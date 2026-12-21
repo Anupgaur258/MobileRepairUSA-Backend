@@ -1,0 +1,15 @@
+{
+  "dependencies": {
+    "otpauth": "^9.6.0",
+    "stripe": "^23.4.0"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1",
+    "prettier": "^3.10.3"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node test.mjs",
+    "setup": "node setup.mjs"
+  }
+}

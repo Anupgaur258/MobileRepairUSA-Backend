@@ -1,0 +1,726 @@
+﻿import http from "node:http";
+import { DatabaseSync, backup } from "node:sqlite";
+import {
+  randomUUID,
+  randomBytes,
+  scryptSync,
+  timingSafeEqual,
+} from "node:crypto";
+import { readFileSync, mkdirSync, existsSync } from "node:fs";
+import { extname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import Stripe from "stripe";
+import { TOTP, Secret } from "otpauth";
+
+process.chdir(fileURLToPath(new URL(".", import.meta.url)));
+if (!process.env.TEST_MODE && existsSync(".env")) process.loadEnvFile(".env");
+const env = process.env,
+  port = Number(env.PORT || 4100),
+  origin = env.PUBLIC_URL || "http://localhost:" + port;
+const admin = env.ADMIN_EMAIL?.toLowerCase(),
+  stripe = env.STRIPE_KEY && new Stripe(env.STRIPE_KEY);
+const data = env.DATA_DIR || "data";
+mkdirSync(data, { recursive: true });
+const db = new DatabaseSync(data + "/shop.db");
+db.exec(
+  "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(kind TEXT,id TEXT PRIMARY KEY,value TEXT)",
+);
+const all = (k) =>
+  db
+    .prepare("select value from records where kind=? order by rowid desc")
+    .all(k)
+    .map((x) => JSON.parse(x.value));
+const get = (id) =>
+  JSON.parse(
+    db.prepare("select value from records where id=?").get(id)?.value || "null",
+  );
+function save(k, x) {
+  db.prepare(
+    "insert into records values(?,?,?) on conflict(id) do update set value=excluded.value where kind=excluded.kind",
+  ).run(k, x.id, JSON.stringify(x));
+  return x;
+}
+const remove = (id) => db.prepare("delete from records where id=?").run(id);
+if (!get("seed")) {
+  for (const [title, amount] of [
+    ["Diagnostic", 39],
+    ["Liquid damage inspection", 69],
+    ["Camera repair", 99],
+    ["Charging port", 89],
+    ["Battery replacement", 79],
+    ["Screen replacement", 149],
+  ])
+    save("service", {
+      id: randomUUID(),
+      title,
+      amount,
+      description: "Starting estimate â€¢ parts and labor",
+    });
+  save("meta", { id: "seed" });
+}
+const check = (ok, message = "Invalid request") => {
+  if (!ok) throw { message, public: true };
+};
+const field = (v, max = 180) => {
+  check(
+    typeof v === "string" && v.trim() && v.length <= max,
+    "Check required fields and length",
+  );
+  return v.trim();
+};
+const amount = (v) => {
+  check(
+    Number(v) > 0 && Number(v) <= 100000 && /^\d+(\.\d{1,2})?$/.test(String(v)),
+    "Enter a valid amount",
+  );
+  return Number(v);
+};
+const photo = (v) => {
+  check(
+    !v ||
+      (typeof v === "string" &&
+        v.length < 1500000 &&
+        /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(v)),
+    "Choose a smaller JPG, PNG or WebP",
+  );
+  return v || "";
+};
+const stamp = () => new Date().toISOString();
+const day = (i) =>
+  new Date(Date.now() + i * 86400000).toLocaleDateString("en-CA", {
+    timeZone: "America/Los_Angeles",
+  });
+const closed = ["Cancelled", "Rejected", "Completed"];
+function settings() {
+  return (
+    get("studio") || {
+      phone: "",
+      email: "",
+      address: "",
+      instagram: "",
+      start: 10,
+      end: 18,
+      days: [1, 2, 3, 4, 5, 6],
+      closures: [],
+    }
+  );
+}
+function slots() {
+  const config = settings();
+  const busy = new Set(
+    all("job")
+      .filter((j) => !closed.includes(j.status))
+      .map((j) => j.slot),
+  );
+  return Array.from({ length: 30 }, (_, i) => day(i + 1))
+    .filter(
+      (d) =>
+        config.days.includes(new Date(d).getUTCDay()) &&
+        !config.closures.includes(d),
+    )
+    .flatMap((d) =>
+      Array.from(
+        { length: config.end - config.start },
+        (_, i) => d + " " + String(config.start + i).padStart(2, "0") + ":00",
+      ),
+    )
+    .filter((s) => !busy.has(s));
+}
+const sessions = new Map(),
+  attempts = new Map();
+let lastOtp = -1;
+function auth(b, ip) {
+  const email = field(b.email).toLowerCase(),
+    pw = field(b.password);
+  check(
+    /^\S+@\S+\.\S+$/.test(email) && pw.length >= 10,
+    "Use a valid email and at least 10 password characters",
+  );
+  const count = attempts.get(ip) || 0;
+  check(count < 25, "Try again in a few minutes");
+  attempts.set(ip, count + 1);
+  const staff = email === admin;
+  const id = "user:" + email;
+  let u = get(id);
+  if (staff) {
+    check(
+      b.action === "login" &&
+        env.ADMIN_PASSWORD &&
+        env.ADMIN_TOTP &&
+        pw === env.ADMIN_PASSWORD,
+      "Check admin settings or credentials",
+    );
+    const otp = new TOTP({ secret: Secret.fromBase32(env.ADMIN_TOTP) });
+    const counter = otp.counter();
+    check(
+      otp.validate({ token: String(b.code) }) === 0 && counter > lastOtp,
+      "Enter a fresh authenticator code",
+    );
+    lastOtp = counter;
+  } else if (b.action === "register") {
+    check(!u, "Email unavailable");
+    const salt = randomBytes(16).toString("hex");
+    u = save("user", {
+      id,
+      email,
+      salt,
+      hash: scryptSync(pw, salt, 64).toString("hex"),
+    });
+  } else
+    check(
+      u &&
+        !u.disabled &&
+        timingSafeEqual(scryptSync(pw, u.salt, 64), Buffer.from(u.hash, "hex")),
+      "Invalid login",
+    );
+  const token = randomUUID();
+  sessions.set(token, { email, staff, expires: Date.now() + 28800000 });
+  return token;
+}
+setInterval(() => {
+  attempts.clear();
+  for (const [id, u] of sessions)
+    if (u.expires < Date.now()) sessions.delete(id);
+}, 300000);
+function update(j, event) {
+  j.history.push({ event, at: stamp() });
+  save("job", j);
+  const text =
+    "FIXTRIX " +
+    j.id +
+    " â€¢ " +
+    event +
+    " â€¢ " +
+    j.slot +
+    " Pacific. " +
+    origin +
+    "/tracking";
+  for (const channel of [
+    "email",
+    ...(j.sms ? ["sms"] : []),
+    ...(j.whatsapp ? ["whatsapp"] : []),
+  ])
+    save("notice", {
+      id: randomUUID(),
+      channel,
+      to: channel === "email" ? j.email : j.phone,
+      text,
+      tries: 0,
+    });
+  return { id: j.id };
+}
+let sending = false;
+async function deliver() {
+  if (sending) return;
+  sending = true;
+  try {
+    for (const n of all("notice")) {
+      if (n.tries >= 5) continue;
+      const email = n.channel === "email",
+        wa = n.channel === "whatsapp";
+      const from = wa ? env.WHATSAPP_FROM : env.SMS_FROM;
+      if (
+        email
+          ? !(env.RESEND_KEY && env.EMAIL_FROM)
+          : !(env.TWILIO_SID && env.TWILIO_TOKEN && from)
+      )
+        continue;
+      try {
+        const response = await fetch(
+          email
+            ? "https://api.resend.com/emails"
+            : "https://api.twilio.com/2010-04-01/Accounts/" +
+                env.TWILIO_SID +
+                "/Messages.json",
+          {
+            method: "POST",
+            signal: AbortSignal.timeout(10000),
+            headers: email
+              ? {
+                  Authorization: "Bearer " + env.RESEND_KEY,
+                  "Content-Type": "application/json",
+                }
+              : {
+                  Authorization:
+                    "Basic " +
+                    Buffer.from(
+                      env.TWILIO_SID + ":" + env.TWILIO_TOKEN,
+                    ).toString("base64"),
+                },
+            body: email
+              ? JSON.stringify({
+                  from: env.EMAIL_FROM,
+                  to: n.to,
+                  subject: "FIXTRIX repair update",
+                  text: n.text,
+                })
+              : new URLSearchParams({
+                  To: (wa ? "whatsapp:" : "") + n.to,
+                  From: from,
+                  Body: n.text,
+                }),
+          },
+        );
+        if (response.ok) {
+          remove(n.id);
+          continue;
+        }
+      } catch {}
+      n.tries++;
+      save("notice", n);
+    }
+  } finally {
+    sending = false;
+  }
+}
+const paid = (j) => Math.round(j.payments.reduce((s, p) => s + p.cents, 0));
+const due = (j) => Math.round((j.quote ?? j.estimate) * 100) - paid(j);
+const locks = new Set();
+async function sync(j) {
+  if (!j.checkout || locks.has(j.id)) return;
+  locks.add(j.id);
+  try {
+    const session = await stripe.checkout.sessions.retrieve(j.checkout);
+    if (session.payment_status === "paid") {
+      j.payments.push({
+        id: session.payment_intent,
+        cents: session.amount_total,
+        at: stamp(),
+      });
+      delete j.checkout;
+      update(j, "Payment received $" + session.amount_total / 100);
+    } else if (session.status === "expired") {
+      delete j.checkout;
+      save("job", j);
+    }
+  } finally {
+    locks.delete(j.id);
+  }
+}
+async function tick() {
+  for (const j of all("job")) {
+    if (j.checkout && stripe) await sync(j).catch(() => {});
+    if (
+      j.status === "Confirmed" &&
+      j.slot.startsWith(day(1)) &&
+      j.reminded !== j.slot
+    ) {
+      j.reminded = j.slot;
+      update(j, "Appointment tomorrow");
+    }
+  }
+  await deliver();
+}
+setInterval(tick, 60000);
+function snapshot(u) {
+  const jobs = all("job");
+  const base = {
+    studio: settings(),
+    services: all("service"),
+    slots: slots(),
+    reviews: jobs.filter((j) => j.published).map((j) => j.review),
+    payments: !!stripe,
+  };
+  if (!u) return base;
+  Object.assign(base, {
+    email: u.email,
+    staff: u.staff,
+    jobs: jobs.filter((j) => u.staff || j.email === u.email),
+  });
+  if (u.staff)
+    Object.assign(base, {
+      customers: all("user").map(({ email, disabled }) => ({
+        email,
+        disabled,
+      })),
+      items: all("item"),
+      pending: all("notice").length,
+      integrations: {
+        Stripe: !!stripe,
+        Email: !!(env.RESEND_KEY && env.EMAIL_FROM),
+        SMS: !!(env.TWILIO_SID && env.TWILIO_TOKEN && env.SMS_FROM),
+        WhatsApp: !!(env.TWILIO_SID && env.TWILIO_TOKEN && env.WHATSAPP_FROM),
+      },
+    });
+  return base;
+}
+async function api(b, req, res) {
+  const a = b.action,
+    token = req.headers.cookie?.match(/(?:^|; )fx=([^;]+)/)?.[1];
+  let u = sessions.get(token);
+  if (u && (u.expires < Date.now() || get("user:" + u.email)?.disabled))
+    u = null;
+  if (a === "state") return snapshot(u);
+  if (a === "logout") {
+    sessions.delete(token);
+    return {};
+  }
+  if (["login", "register"].includes(a)) {
+    const key = auth(b, req.socket.remoteAddress);
+    res.setHeader(
+      "Set-Cookie",
+      "fx=" +
+        key +
+        "; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800" +
+        (origin.startsWith("https:") ? "; Secure" : ""),
+    );
+    return {};
+  }
+  check(u, "Please sign in again");
+  const staff = u.staff;
+  if (staff && a === "settings") {
+    const start = Number(b.start),
+      end = Number(b.end);
+    check(
+      Number.isInteger(start) &&
+        Number.isInteger(end) &&
+        start >= 0 &&
+        start < end &&
+        end <= 24,
+      "Check opening hours",
+    );
+    const days = [0, 1, 2, 3, 4, 5, 6].filter(
+      (i) => Array.isArray(b.days) && b.days.includes(String(i)),
+    );
+    check(days.length, "Choose at least one working day");
+    const closures = String(b.closures || "")
+      .split(/[\s,]+/)
+      .filter(Boolean);
+    check(
+      closures.length <= 366 &&
+        closures.every(
+          (d) =>
+            /^\d{4}-\d\d-\d\d$/.test(d) &&
+            Number.isFinite(Date.parse(d)) &&
+            new Date(d).toISOString().startsWith(d),
+        ),
+      "Enter closure dates as YYYY-MM-DD",
+    );
+    const phone = b.phone ? field(b.phone, 30) : "",
+      email = b.email ? field(b.email) : "",
+      address = b.address ? field(b.address) : "",
+      instagram = b.instagram ? field(b.instagram) : "";
+    check(!phone || /^\+?[\d ()-]{7,29}$/.test(phone), "Check phone number");
+    check(!email || /^[^\s@?]+@[^\s@?]+\.[^\s@?]+$/.test(email), "Check email");
+    check(
+      !instagram ||
+        /^https:\/\/(www\.)?instagram\.com\/[\w.]+\/?$/i.test(instagram),
+      "Use your full Instagram profile URL",
+    );
+    save("meta", {
+      id: "studio",
+      phone,
+      email,
+      address,
+      instagram,
+      start,
+      end,
+      days,
+      closures,
+    });
+    return {};
+  }
+  if (staff && a === "customer") {
+    const c = get("user:" + field(b.email));
+    check(c);
+    c.disabled = !c.disabled;
+    save("user", c);
+    for (const [k, s] of sessions) if (s.email === c.email) sessions.delete(k);
+    return {};
+  }
+  if (staff && ["service", "item"].includes(a)) {
+    const old = all(a).find((x) => x.id === b.id);
+    check(!b.id || old);
+    if (b.delete) {
+      check(old);
+      remove(old.id);
+      return {};
+    }
+    const x = {
+      id: old?.id || randomUUID(),
+      title: field(b.title),
+      description: field(b.description, 1000),
+      amount: amount(b.amount),
+      image: photo(b.image ?? old?.image),
+      at: old?.at || stamp(),
+    };
+    if (a === "item") {
+      check(
+        ["Expense", "Stock"].includes(b.type) &&
+          Number.isInteger(+b.qty) &&
+          +b.qty >= 0,
+      );
+      Object.assign(x, { qty: +b.qty, type: b.type });
+    }
+    save(a, x);
+    return {};
+  }
+  if (a === "book") {
+    const service = all("service").find((s) => s.id === b.service);
+    check(
+      service && b.authorized && !staff,
+      "Choose a service and authorize inspection with a customer account",
+    );
+    check(
+      slots().includes(b.slot),
+      "Time unavailable. Refresh and select another slot.",
+    );
+    check(["Drop-off", "Pickup"].includes(b.method));
+    const j = {
+      id: "FX-" + randomUUID().slice(0, 13).toUpperCase(),
+      email: u.email,
+      name: field(b.name),
+      phone: field(b.phone),
+      device: field(b.device),
+      model: field(b.model),
+      storage: field(b.storage),
+      issue: service.title,
+      estimate: service.amount,
+      method: b.method,
+      address: b.method === "Pickup" ? field(b.address) : "",
+      slot: b.slot,
+      authorized: stamp(),
+      sms: !!b.sms,
+      whatsapp: !!b.whatsapp,
+      status: "Requested",
+      payments: [],
+      history: [],
+      messages: [],
+      qc: [],
+    };
+    if (j.sms || j.whatsapp)
+      check(
+        /^\+\d{9,15}$/.test(j.phone),
+        "Use international phone format e.g. +12535550100",
+      );
+    return update(j, "Booking requested");
+  }
+  const j = all("job").find(
+    (x) => x.id === b.id && (staff || u.email === x.email),
+  );
+  check(j && !locks.has(j.id), "Repair unavailable. Retry shortly.");
+  const early = ["Requested", "Confirmed"].includes(j.status);
+  if (a === "message") {
+    j.messages.push({
+      from: staff ? "FIXTRIX" : "Customer",
+      text: field(b.text, 1000),
+      at: stamp(),
+    });
+    return update(j, "Support message");
+  }
+  if (a === "review" && !staff && j.status === "Completed") {
+    j.review = field(b.text, 500);
+    j.published = false;
+    return save("job", j);
+  }
+  if (a === "publish" && staff && j.review) {
+    j.published = !j.published;
+    return save("job", j);
+  }
+  if (a === "sync" && stripe) {
+    await sync(j);
+    return {};
+  }
+  if (
+    a === "pay" &&
+    stripe &&
+    !staff &&
+    !["Rejected", "Cancelled", "Completed"].includes(j.status)
+  ) {
+    locks.add(j.id);
+    try {
+      if (j.checkout) {
+        const s = await stripe.checkout.sessions.retrieve(j.checkout);
+        check(s.url, "Refresh payment history");
+        return { url: s.url };
+      }
+      const cents = j.approved ? due(j) : Math.min(2500 - paid(j), due(j));
+      check(cents > 0, "No payment due");
+      const s = await stripe.checkout.sessions.create({
+        mode: "payment",
+        payment_method_types: ["card"],
+        customer_email: j.email,
+        invoice_creation: { enabled: true },
+        line_items: [
+          {
+            quantity: 1,
+            price_data: {
+              currency: "usd",
+              unit_amount: cents,
+              product_data: {
+                name:
+                  "FIXTRIX " + j.id + (j.approved ? " balance" : " deposit"),
+              },
+            },
+          },
+        ],
+        success_url: origin + "/tracking?paid=" + j.id,
+        cancel_url: origin + "/tracking",
+      });
+      j.checkout = s.id;
+      save("job", j);
+      return { url: s.url };
+    } finally {
+      locks.delete(j.id);
+    }
+  }
+  if (a === "expire" && stripe && j.checkout) {
+    locks.add(j.id);
+    try {
+      const session = await stripe.checkout.sessions.expire(j.checkout);
+      check(session.status === "expired", "Refresh payment history");
+      delete j.checkout;
+      save("job", j);
+      return {};
+    } finally {
+      locks.delete(j.id);
+    }
+  }
+  check(!j.checkout, "Open checkout. Finish payment or close checkout first.");
+  if (a === "refund" && staff) {
+    const p = j.payments.find(
+      (p) => p.id === b.payment && p.cents > 0 && !p.refunded,
+    );
+    check(p);
+    if (p.id.startsWith("cash-")) {
+      check(b.returned === true, "Confirm cash has been returned");
+      p.refunded = true;
+      j.payments.push({ id: "refund-" + p.id, cents: -p.cents, at: stamp() });
+      return update(j, "Cash refund recorded");
+    }
+    check(stripe && p.id.startsWith("pi_"), "Check Stripe configuration");
+    locks.add(j.id);
+    try {
+      const r = await stripe.refunds.create(
+        { payment_intent: p.id },
+        { idempotencyKey: "refund-" + p.id },
+      );
+      check(
+        r.status === "succeeded",
+        "Refund pending or failed. Verify in Stripe.",
+      );
+      p.refunded = true;
+      j.payments.push({ id: r.id, cents: -p.cents, at: stamp() });
+      return update(j, "Refund issued");
+    } finally {
+      locks.delete(j.id);
+    }
+  }
+  if (a === "cancel" && early) j.status = "Cancelled";
+  else if (a === "move" && early && slots().includes(b.slot)) {
+    j.slot = b.slot;
+    j.status = "Requested";
+  } else if (
+    a === "approve" &&
+    !staff &&
+    j.status === "Quoted" &&
+    b.quote === j.quote
+  ) {
+    j.approved = stamp();
+    j.status = "Authorized";
+  } else if (staff && a === "report") {
+    j.condition = field(b.condition, 1000);
+    j.photo = photo(b.photo || j.photo);
+    j.qc = ["Power", "Display", "Function"].filter((v) => b.qc?.includes(v));
+    return update(j, "Inspection updated");
+  } else if (staff && a === "status") {
+    const next = {
+      Requested: ["Confirmed", "Rejected"],
+      Confirmed: ["Quoted", "Rejected"],
+      Quoted: ["Quoted", "Rejected"],
+      Authorized: ["Repairing"],
+      Repairing: ["Ready"],
+      Ready: ["Completed"],
+    };
+    check(next[j.status]?.includes(b.status), "Invalid status change");
+    if (b.status === "Quoted") {
+      check(j.condition, "Save the condition report first");
+      j.quote = amount(b.quote);
+    }
+    if (b.status === "Ready")
+      check(j.qc.length === 3, "Complete quality checks first");
+    if (b.status === "Completed") {
+      check(due(j) <= 0 || b.cash, "Confirm collection of remaining balance");
+      if (due(j) > 0)
+        j.payments.push({
+          id: "cash-" + randomUUID(),
+          at: stamp(),
+          cents: due(j),
+        });
+      j.warranty = new Date(Date.now() + 90 * 86400000)
+        .toISOString()
+        .slice(0, 10);
+    }
+    j.status = b.status;
+  } else check(false, "This action is unavailable");
+  return update(j, j.status + (j.status === "Quoted" ? " $" + j.quote : ""));
+}
+
+http
+  .createServer(async (req, res) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const path = new URL(req.url, origin).pathname;
+      if (path === "/api") {
+        res.setHeader("Content-Type", "application/json");
+        check(
+          req.method === "POST" &&
+            req.headers["content-type"] === "application/json" &&
+            (!req.headers.origin || req.headers.origin === origin),
+          "Use " + origin,
+        );
+        let body = "",
+          size = 0;
+        req.setEncoding("utf8");
+        for await (const c of req) {
+          size += c.length;
+          check(size < 1600000, "Upload too large");
+          body += c;
+        }
+        res.end(JSON.stringify(await api(JSON.parse(body), req, res)));
+        return;
+      }
+      const isAdmin = path === "/admin" || path === "/admin/";
+      const file = isAdmin
+        ? "../Admin/index.html"
+        : path === "/"
+          ? "../Frontend/dist/index.html"
+          : /^\/[a-z-]+(?:\/[a-z-]+)?\/?$/.test(path)
+            ? "../Frontend/dist" + path.replace(/\/$/, "") + "/index.html"
+            : "../Frontend/dist" + path;
+      check(
+        isAdmin ||
+          resolve(file).startsWith(
+            resolve("../Frontend/dist") +
+              (process.platform === "win32" ? "\\" : "/"),
+          ),
+      );
+      const type = {
+        ".html": "text/html; charset=utf-8",
+        ".css": "text/css",
+        ".js": "text/javascript",
+        ".svg": "image/svg+xml",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+      }[extname(file)];
+      check(type);
+      res.setHeader("Content-Type", type);
+      res.end(readFileSync(file));
+    } catch (e) {
+      res.statusCode = 400;
+      res.end(
+        JSON.stringify({
+          error: e.public
+            ? e.message
+            : "Request failed. Check inputs or provider configuration.",
+        }),
+      );
+    }
+  })
+  .listen(port, env.HOST || "127.0.0.1", () => console.log(origin));
+async function archive() {
+  await backup(db, data + "/backup-" + new Date().getUTCDay() + ".db");
+}
+archive().catch(console.error);
+setInterval(() => archive().catch(console.error), 86400000);

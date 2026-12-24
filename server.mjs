@@ -86,10 +86,84 @@ const photo = (v) => {
   return v || "";
 };
 const stamp = () => new Date().toISOString();
-const day = (i) =>
-  new Date(Date.now() + i * 86400000).toLocaleDateString("en-CA", {
+const day = (i) => {
+  const local = new Date().toLocaleDateString("en-CA", {
     timeZone: "America/Los_Angeles",
   });
+  return new Date(Date.parse(local) + i * 86400000).toISOString().slice(0, 10);
+};
+// Rider links and the latest position exist only for an active trip, in memory.
+const trips = new Map();
+const moving = ["Out for pickup", "Out for delivery"];
+function point(p) {
+  check(
+    p &&
+      Number.isFinite(p.lat) &&
+      Math.abs(p.lat) <= 90 &&
+      Number.isFinite(p.lng) &&
+      Math.abs(p.lng) <= 180,
+    "Invalid coordinates",
+  );
+  return { lat: p.lat, lng: p.lng };
+}
+function activeTrip(id) {
+  const t = trips.get(id);
+  if (!t) return;
+  if (t.expiry <= Date.now()) {
+    trips.delete(id);
+    return;
+  }
+  if (t.position && Date.now() - t.position.at > 60000) delete t.position;
+  return t;
+}
+setInterval(() => {
+  for (const id of trips.keys()) activeTrip(id);
+}, 15000);
+function tracking(j, staff) {
+  const t = activeTrip(j.id);
+  if (!t) return null;
+  return {
+    position: t.position || null,
+    ...(staff ? { link: "/rider#" + j.id + "/" + t.token } : {}),
+  };
+}
+function riderApi(b) {
+  const t = activeTrip(b.id);
+  check(
+    t && t.token === b.token,
+    "Trip closed or link expired. Stop sharing and contact FIXTRIX.",
+  );
+  if (b.action === "riderInfo") {
+    const j = get(b.id);
+    check(j && moving.includes(j.status));
+    return {
+      id: j.id,
+      rider: j.rider,
+      address: j.address,
+      eta: j.eta,
+      status: j.status,
+    };
+  }
+  if (b.action === "riderStop") {
+    delete t.position;
+    return {};
+  }
+  check(b.action === "riderLocation" && b.consent === true);
+  const at = Date.now();
+  check(
+    Number.isFinite(b.timestamp) && Math.abs(at - b.timestamp) < 60000,
+    "GPS fix is stale. Check your device time.",
+  );
+  check(Number.isFinite(b.accuracy) && b.accuracy >= 0);
+  if (!t.position || t.position.timestamp < b.timestamp)
+    t.position = {
+      ...point(b),
+      accuracy: Math.round(b.accuracy),
+      at,
+      timestamp: b.timestamp,
+    };
+  return {};
+}
 const closed = ["Cancelled", "Rejected", "Completed"];
 function settings() {
   return (
@@ -325,7 +399,9 @@ function snapshot(u) {
   Object.assign(base, {
     email: u.email,
     staff: u.staff,
-    jobs: jobs.filter((j) => u.staff || j.email === u.email),
+    jobs: jobs
+      .filter((j) => u.staff || j.email === u.email)
+      .map((j) => ({ ...j, trip: tracking(j, u.staff) })),
   });
   if (u.staff)
     Object.assign(base, {
@@ -351,6 +427,8 @@ async function api(b, req, res) {
   if (u && (u.expires < Date.now() || get("user:" + u.email)?.disabled))
     u = null;
   if (a === "state") return snapshot(u);
+  if (["riderInfo", "riderStop", "riderLocation"].includes(a))
+    return riderApi(b);
   if (a === "logout") {
     sessions.delete(token);
     return {};
@@ -368,6 +446,15 @@ async function api(b, req, res) {
   }
   check(u, "Please sign in again");
   const staff = u.staff;
+  if (a === "follow") {
+    const jobs = all("job").filter((j) => staff || j.email === u.email);
+    return jobs.map((j) => ({
+      id: j.id,
+      status: j.status,
+      events: j.history.length,
+      trip: tracking(j, staff),
+    }));
+  }
   if (staff && a === "settings") {
     const start = Number(b.start),
       end = Number(b.end);
@@ -462,6 +549,10 @@ async function api(b, req, res) {
       "Choose a service and authorize inspection with a customer account",
     );
     check(
+      b.expectedAmount === undefined || b.expectedAmount === service.amount,
+      "The price changed. Review the updated estimate before booking.",
+    );
+    check(
       slots().includes(b.slot),
       "Time unavailable. Refresh and select another slot.",
     );
@@ -477,7 +568,8 @@ async function api(b, req, res) {
       issue: service.title,
       estimate: service.amount,
       method: b.method,
-      address: b.method === "Pickup" ? field(b.address) : "",
+      address: field(b.address, 300),
+      destination: b.destination ? point(b.destination) : null,
       slot: b.slot,
       authorized: stamp(),
       sms: !!b.sms,
@@ -500,6 +592,67 @@ async function api(b, req, res) {
   );
   check(j && !locks.has(j.id), "Repair unavailable. Retry shortly.");
   const early = ["Requested", "Confirmed"].includes(j.status);
+  if (staff && a === "dispatch") {
+    const pickup = j.status === "Confirmed" && j.method === "Pickup";
+    check(
+      pickup || j.status === "Ready" || moving.includes(j.status),
+      "Approve the booking or finish repair first.",
+    );
+    check(j.address, "Missing customer address");
+    const minutes = Number(b.minutes);
+    check(
+      Number.isInteger(minutes) && minutes >= 1 && minutes <= 480,
+      "Enter 1–480 minutes",
+    );
+    j.rider = field(b.rider, 60);
+    j.eta = new Date(Date.now() + minutes * 60000).toISOString();
+    if (!moving.includes(j.status)) j.status = pickup ? moving[0] : moving[1];
+    trips.set(j.id, {
+      token: randomBytes(32).toString("hex"),
+      expiry: Date.now() + 8 * 3600000,
+    });
+    return update(j, j.status + " · " + j.rider + " · ETA " + minutes + " min");
+  }
+  if (staff && a === "eta" && moving.includes(j.status)) {
+    const minutes = Number(b.minutes);
+    check(
+      Number.isInteger(minutes) && minutes >= 1 && minutes <= 480,
+      "Enter 1–480 minutes",
+    );
+    j.eta = new Date(Date.now() + minutes * 60000).toISOString();
+    return update(j, "Updated arrival estimate · " + minutes + " min");
+  }
+  if (staff && a === "arrive" && moving.includes(j.status)) {
+    j.status =
+      j.status === moving[0] ? "Arrived for pickup" : "Arrived for delivery";
+    trips.delete(j.id);
+    delete j.eta;
+    return update(j, j.status);
+  }
+  if (
+    staff &&
+    a === "receive" &&
+    (j.status === "Arrived for pickup" ||
+      (j.status === "Confirmed" && j.method === "Drop-off"))
+  ) {
+    j.status = "Received";
+    j.receivedAt = stamp();
+    return update(j, "Device received");
+  }
+  if (
+    staff &&
+    a === "duration" &&
+    ["Received", "Quoted", "Authorized", "Repairing"].includes(j.status)
+  ) {
+    const days = Number(b.daysToRepair);
+    check(Number.isInteger(days) && days >= 1 && days <= 15, "Enter 1–15 days");
+    j.daysToRepair = days;
+    j.finishBy = day(days);
+    return update(
+      j,
+      "Estimated completion " + j.finishBy + " · " + days + " days",
+    );
+  }
   if (a === "message") {
     j.messages.push({
       from: staff ? "FIXTRIX" : "Customer",
@@ -525,7 +678,7 @@ async function api(b, req, res) {
     a === "pay" &&
     stripe &&
     !staff &&
-    !["Rejected", "Cancelled", "Completed"].includes(j.status)
+    !["Requested", "Rejected", "Cancelled", "Completed"].includes(j.status)
   ) {
     locks.add(j.id);
     try {
@@ -626,14 +779,17 @@ async function api(b, req, res) {
   } else if (staff && a === "status") {
     const next = {
       Requested: ["Confirmed", "Rejected"],
-      Confirmed: ["Quoted", "Rejected"],
+      Confirmed: ["Rejected"],
+      Received: ["Quoted"],
       Quoted: ["Quoted", "Rejected"],
       Authorized: ["Repairing"],
       Repairing: ["Ready"],
-      Ready: ["Completed"],
+      Ready: j.method === "Drop-off" ? ["Completed"] : [],
+      "Arrived for delivery": ["Completed"],
     };
     check(next[j.status]?.includes(b.status), "Invalid status change");
     if (b.status === "Quoted") {
+      check(j.finishBy, "Set the repair time first");
       check(j.condition, "Save the condition report first");
       j.quote = amount(b.quote);
     }
@@ -650,8 +806,10 @@ async function api(b, req, res) {
       j.warranty = new Date(Date.now() + 90 * 86400000)
         .toISOString()
         .slice(0, 10);
+      if (j.status === "Arrived for delivery") j.deliveredAt = stamp();
     }
     j.status = b.status;
+    if (j.deliveredAt) return update(j, "Delivered · repair complete");
   } else check(false, "This action is unavailable");
   return update(j, j.status + (j.status === "Quoted" ? " $" + j.quote : ""));
 }
@@ -662,6 +820,13 @@ http
     res.setHeader("Cache-Control", "no-store");
     try {
       const path = new URL(req.url, origin).pathname;
+      if (path === "/rider" || path === "/rider/") {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.setHeader("Referrer-Policy", "no-referrer");
+        res.setHeader("Permissions-Policy", "geolocation=(self)");
+        res.end(readFileSync("rider.html"));
+        return;
+      }
       if (path === "/api") {
         res.setHeader("Content-Type", "application/json");
         check(
@@ -682,6 +847,17 @@ http
         return;
       }
       const isAdmin = path === "/admin" || path === "/admin/";
+      if (
+        ["/tracking", "/tracking/", "/portal", "/account", "/track"].includes(
+          path,
+        )
+      ) {
+        res.writeHead(302, {
+          Location: "/customer.html" + new URL(req.url, origin).search,
+        });
+        res.end();
+        return;
+      }
       const file = isAdmin
         ? "../Admin/index.html"
         : path === "/"
@@ -706,7 +882,14 @@ http
       }[extname(file)];
       check(type);
       res.setHeader("Content-Type", type);
-      res.end(readFileSync(file));
+      if (!isAdmin && file.endsWith("/index.html")) {
+        res.end(
+          readFileSync(file, "utf8").replace(
+            '<html lang="en">',
+            '<html lang="en" data-connected>',
+          ),
+        );
+      } else res.end(readFileSync(file));
     } catch (e) {
       res.statusCode = 400;
       res.end(

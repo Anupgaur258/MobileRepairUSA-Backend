@@ -20,9 +20,13 @@ For frontend hot reload run npm.cmd run dev in Frontend alongside the default AP
 
 ## Owner workflow
 
+The development site at http://localhost:5180 and the server at http://localhost:4100 use the connected booking wizard. The default static build served independently on Vercel or with npm run preview stays in demo mode. Demo appointments are local to that browser. Use the Backend server for shared bookings and the staff dashboard. Keep the customer and staff sessions in separate browser profiles.
+
+The seven steps are device, model, storage, repair, time, contact details and review. Booking progress reaches 100% once a request is saved. Repair progress is a separate indicator on the dashboard and starts at 0% until staff confirm the appointment. The staff booking list can be searched by model, capacity, repair ID or customer, and filtered by status and appointment date.
+
 1. In Services, add an image from Photos, title, description and dollar amount. Save to publish. Expand a saved service to edit or delete. Replace the seed estimates before taking requests. Estimates are per service, independent of model and storage.
-2. Customers register, select a device, storage, issue and Pacific time, then request pickup or drop-off. By default, one appointment per hour is available Monday through Saturday from 10 am through 5 pm for the next 30 days. The request reserves the slot. Customers can reschedule or cancel until inspection advances to a quote.
-3. Approve or reject in Bookings. Save the intake notes and image before sending a final quote. Customer approval records authorization and time. Start repair, check Power, Display and Function, mark Ready, collect balance, then complete. Only check the cash box if payment was actually collected. Completion starts 90-day coverage. Customer downloads include payment entries and warranty as text.
+2. Customers register, select a device, storage, issue and Pacific time, then request pickup or drop-off. By default, one appointment per hour is available Monday through Saturday from 10 am through 5 pm for the next 30 days. The request reserves the slot. An address is required. Customers may reschedule or cancel in Requested or Confirmed status. Only staff acceptance confirms a booking.
+3. Approve or reject in Bookings. For pickup, dispatch a rider, mark arrival and record receipt. For in-store drop-off, record receipt directly. Set a repair estimate of 1 to 15 days. Save the intake notes and image before sending a final quote. Customer approval records authorization and time. Start repair, check Power, Display and Function, mark Ready, dispatch a return rider and mark arrival (or arrange in-store collection for drop-offs), collect balance, then complete. Only check the cash box if payment was actually collected. Completion starts 90-day coverage. Customer downloads include payment entries and warranty as text.
 4. Use the support thread for changes, questions or refund requests. Review and publish completed-job feedback. Under Payments, refund a full Stripe payment after review. Cancellation does not automatically refund. For cash, return the money first and record the full refund once. Partial and pending provider refunds need manual reconciliation. Use Inventory to record stock counts and expenses separately. Reports show lifetime totals before processor fees and taxes.
 
 ## Launch dependencies
@@ -34,5 +38,12 @@ For frontend hot reload run npm.cmd run dev in Frontend alongside the default AP
 * Confirm actual location, hours, price list, supported models, deposits, tax handling, pickup radius and 90-day warranty. Model and capacity choices are intake labels. Have Washington counsel review policy drafts and authorization language. Never collect a device passcode in messages or reports.
 * The current single-process SQLite deployment stores photos in records and sessions in memory. Protect the data directory. Startup and daily snapshots rotate by weekday locally. Schedule encrypted off-site backups separately and test restore into a new directory with the server stopped. Review retention and access. Before expansion, move photos to private object storage, paginate the job list, add staff roles and audit logs, use shared sessions and a transactional database with per-location scheduling. Add email verification, account recovery, security review and monitoring before a public rollout.
 
+## Rider dispatch and live location
 
+Use one shared HTTPS backend on all devices. Localhost works for testing on one machine. The standalone static demo has no shared tracking.
 
+For each trip enter the rider name and estimated minutes. Send the private link only to that rider. Anyone with the link can see the destination and submit GPS updates. Replace the link if reassigned or exposed. The rider opens the page, starts sharing, allows location and keeps the page in the foreground. They can stop at any time.
+
+Customers open My repairs. A pin added at the service address during booking enables straight-line distance. Staff can adjust the arrival estimate during the trip. There is no traffic routing or third-party map service.
+
+Mark arrival only after verifying it. This closes the link and clears the latest position. A fresh link is required for return delivery. GPS fixes expire after 60 seconds. Links expire after eight hours or a server restart. Reissue a link from the active job if needed.

@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="robots" content="noindex,nofollow" />
+    <title>FIXTRIX · Rider</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f6f5f1;
+        color: #192331;
+        font: 16px/1.5 system-ui;
+      }
+      main {
+        max-width: 510px;
+        margin: auto;
+        padding: 26px 18px;
+      }
+      article {
+        background: white;
+        padding: 22px;
+        border-radius: 24px;
+        box-shadow: 0 10px 30px #18263209;
+      }
+      h1 {
+        font-size: 27px;
+        line-height: 1.15;
+      }
+      strong {
+        color: #ac411a;
+      }
+      small {
+        display: block;
+        color: #536173;
+      }
+      button {
+        width: 100%;
+        min-height: 52px;
+        border: none;
+        border-radius: 30px;
+        background: #ad431d;
+        color: white;
+        font: 600 16px system-ui;
+      }
+      #stop {
+        background: #202c3c;
+      }
+      address {
+        font-style: normal;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      #state {
+        background: #e0ede7;
+        color: #224e3a;
+        padding: 14px;
+        border-radius: 14px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <b>FIX<strong>TRIX</strong> / RIDER</b>
+      <h1 id="stage">Checking assignment…</h1>
+      <article>
+        <small id="job"></small>
+        <h2 id="name"></h2>
+        <small>Customer address</small>
+        <address id="address"></address>
+        <p id="eta"></p>
+        <p>
+          Share your location only for this trip. FIXTRIX staff and the customer
+          can see your latest GPS position. Keep this page open and your screen
+          awake.
+        </p>
+        <p role="status" id="state">Location sharing is off.</p>
+        <button id="start" hidden>Allow & share live location</button>
+        <button id="stop" hidden>Stop sharing</button>
+      </article>
+    </main>
+    <script>
+      const el = (id) => document.getElementById(id);
+      const [id, token] = location.hash.slice(1).split("/");
+      let watch = null,
+        active = false,
+        generation = 0,
+        lastSent = 0,
+        ready = false;
+      const say = (message) => (el("state").textContent = message);
+      async function post(action, fields = {}) {
+        const r = await fetch("/api", {
+          method: "POST",
+          credentials: "omit",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action, id, token, ...fields }),
+          keepalive: action === "riderStop",
+        });
+        const data = await r.json();
+        if (!r.ok) throw Error(data.error);
+        return data;
+      }
+      function halt(message) {
+        generation++;
+        if (watch !== null) navigator.geolocation.clearWatch(watch);
+        watch = null;
+        if (active) post("riderStop").catch(() => {});
+        active = false;
+        el("start").hidden = !ready;
+        el("stop").hidden = true;
+        say(message);
+      }
+      async function checkTrip() {
+        try {
+          const trip = await post("riderInfo");
+          ready = true;
+          el("stage").textContent = trip.status;
+          el("job").textContent = trip.id;
+          el("name").textContent = trip.rider;
+          el("address").textContent = trip.address;
+          el("eta").textContent =
+            "ETA · " +
+            new Date(trip.eta).toLocaleTimeString("en-US", {
+              hour: "numeric",
+              minute: "2-digit",
+              timeZone: "America/Los_Angeles",
+            }) +
+            " Pacific";
+          el("start").hidden = active;
+        } catch (e) {
+          if (e instanceof TypeError) {
+            say("Connection lost. Retrying…");
+            return;
+          }
+          ready = false;
+          halt(e.message);
+          el("stage").textContent = "Assignment unavailable";
+          for (const k of ["address", "eta", "name", "job"])
+            el(k).textContent = "";
+          clearInterval(timer);
+        }
+      }
+      el("start").onclick = () => {
+        if (!isSecureContext || !navigator.geolocation) {
+          say("Open this link over HTTPS and enable browser location access.");
+          return;
+        }
+        if (!ready || active) return;
+        active = true;
+        el("start").hidden = true;
+        el("stop").hidden = false;
+        say("Waiting for location permission and GPS…");
+        const current = ++generation;
+        lastSent = 0;
+        watch = navigator.geolocation.watchPosition(
+          async (p) => {
+            if (current !== generation || Date.now() - lastSent < 3000) return;
+            lastSent = Date.now();
+            try {
+              await post("riderLocation", {
+                consent: true,
+                lat: p.coords.latitude,
+                lng: p.coords.longitude,
+                accuracy: p.coords.accuracy,
+                timestamp: p.timestamp,
+              });
+              if (current === generation)
+                say(
+                  "Sharing · Updated " +
+                    new Date().toLocaleTimeString() +
+                    " · ±" +
+                    Math.round(p.coords.accuracy) +
+                    " m",
+                );
+            } catch (e) {
+              if (current === generation) halt(e.message);
+            }
+          },
+          (e) => {
+            if (current === generation)
+              halt(
+                e.code === 1
+                  ? "Location denied. Enable permission in browser settings and try again."
+                  : "No GPS fix. Try again outdoors.",
+              );
+          },
+          { enableHighAccuracy: true, timeout: 30000, maximumAge: 5000 },
+        );
+      };
+      el("stop").onclick = () => halt("Location sharing stopped.");
+      addEventListener("pagehide", () => halt("Location sharing stopped."));
+      const timer = setInterval(checkTrip, 6000);
+      checkTrip();
+    </script>
+  </body>
+</html>

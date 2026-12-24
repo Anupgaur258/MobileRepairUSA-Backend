@@ -1,4 +1,4 @@
-﻿import { spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { TOTP } from "otpauth";
@@ -35,7 +35,8 @@ function client() {
     return x;
   };
 }
-let browser;
+let browser, panel;
+const panelUrl = "http://127.0.0.1:4392";
 try {
   await Promise.race([
     once(p.stdout, "data"),
@@ -76,6 +77,8 @@ try {
     authorized: true,
     slot: slots[0],
   };
+  await c("book", { ...details, expectedAmount: 9999 }, false);
+  await c("book", { ...details, address: "" }, false);
   const { id } = await c("book", details);
   await other("book", details, false);
   assert.equal((await other("state")).jobs.length, 0);
@@ -84,7 +87,45 @@ try {
   await c("status", { id, status: "Confirmed" }, false);
   const status = (status, fields = {}, ok = true) =>
     a("status", { id, status, ...fields }, ok);
+  const dispatch = { id, rider: "Taylor", minutes: 25 };
+  await a("dispatch", dispatch, false);
   await status("Confirmed");
+  await c("dispatch", dispatch, false);
+  await status("Quoted", { quote: 125 }, false);
+  const rider = client();
+  async function sendRider(stage) {
+    await a("dispatch", dispatch);
+    const trip = (await a("follow")).find((x) => x.id === id).trip;
+    const token = trip.link.split("/").at(-1);
+    const access = { id, token };
+    assert.equal((await rider("riderInfo", access)).status, stage);
+    await rider("riderInfo", { id, token: "invalid" }, false);
+    const loc = {
+      ...access,
+      timestamp: Date.now(),
+      lat: 47.25,
+      lng: -122.44,
+      accuracy: 6,
+    };
+    await rider("riderLocation", loc, false);
+    await rider("riderLocation", { ...loc, consent: true });
+    const tracking = (await c("follow")).find((x) => x.id === id).trip;
+    assert.equal(tracking.link, undefined);
+    assert.equal(tracking.position.lat, 47.25);
+    assert.equal((await other("follow")).length, 0);
+    await rider("riderStop", access);
+    assert.equal((await c("follow"))[0].trip.position, null);
+    await a("eta", { id, minutes: 12 });
+    await c("arrive", { id }, false);
+    await a("arrive", { id });
+    await rider("riderInfo", access, false);
+    assert.equal((await c("follow"))[0].trip, null);
+  }
+  await sendRider("Out for pickup");
+  await a("receive", { id });
+  for (const daysToRepair of [0, 16, 1.5])
+    await a("duration", { id, daysToRepair }, false);
+  await a("duration", { id, daysToRepair: 4 });
   await a("report", { id, condition: "Broken glass" });
   await status("Quoted", { quote: 125 });
   await status("Repairing", {}, false);
@@ -97,12 +138,15 @@ try {
     qc: ["Power", "Display", "Function"],
   });
   await status("Ready");
+  await status("Completed", { cash: true }, false);
+  await sendRider("Out for delivery");
   await status("Completed", { cash: true });
   await c("message", { id, text: "Thank you" });
   await c("review", { id, text: "Good service" });
   await a("publish", { id });
   const state = await c("state");
   assert.ok(state.jobs[0].warranty);
+  assert.ok(state.jobs[0].deliveredAt);
   assert.equal(state.jobs[0].payments[0].cents, 12500);
   assert.equal(state.reviews[0], "Good service");
   const refund = { id, payment: state.jobs[0].payments[0].id, returned: true };
@@ -120,6 +164,11 @@ try {
   });
   console.log("API lifecycle passed");
   if (process.argv.includes("--browser")) {
+    panel = spawn(process.execPath, ["server.mjs"], {
+      cwd:"../Admin", env:{SystemRoot:process.env.SystemRoot,ADMIN_PORT:"4392",BACKEND_URL:url},
+      stdio:["ignore","pipe","inherit"]
+    });
+    await once(panel.stdout,"data");
     browser = await chromium.launch({ channel: "msedge", headless: true });
     const page = await browser.newPage({
       viewport: { width: 390, height: 844 },
@@ -127,67 +176,90 @@ try {
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.route("**/*", (r) =>
-      r.request().url().startsWith(url) ? r.continue() : r.abort(),
+      (r.request().url().startsWith(url) || r.request().url().startsWith(panelUrl)) ? r.continue() : r.abort(),
     );
     page.setDefaultTimeout(6000);
     await page.goto(url);
-    assert.equal(await page.locator("#about").count(), 0);
-    await page.setViewportSize({ width: 1366, height: 850 });
-    await page.click(".desktop-nav a[href='/about']");
-    await page.waitForURL(url + "/about");
-    await page.reload();
-    await page.waitForSelector("#about");
-    assert.equal(await page.locator("#home").count(), 0);
-    await page.goBack();
-    await page.waitForSelector("#home");
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(url + "/pricing");
-    await page.locator(".catalog").first().click();
-    await page.waitForSelector("#booking");
-    await page.locator("#booking select").first().selectOption("Samsung");
-    assert.ok(
-      await page
-        .locator("#booking select")
-        .nth(1)
-        .innerText()
-        .then((x) => x.includes("Galaxy")),
+    await page.goto(url + "/booking");
+    await page.waitForSelector("#repair-form");
+    const choice = async (v) => page.click('[data-v="' + v + '"]');
+    const next = async () => page.click("#next");
+    await choice("Samsung");
+    await next();
+    await page.waitForSelector('[data-v="Galaxy S26 Ultra"]');
+    await page.click("#back");
+    await choice("iPhone");
+    await next();
+    await choice("iPhone 18 Pro Max");
+    await next();
+    await choice("512 GB");
+    await next();
+    await page.click("[data-k=service]");
+    await next();
+    await page.click("[data-k=day]");
+    await page.click("[data-k=time]");
+    await next();
+    await choice("Pickup");
+    await page.fill("[name=address]", "Sample address, Tacoma, WA");
+    await page.context().grantPermissions(["geolocation"], {origin:url});
+    await page.context().setGeolocation({latitude:47.251, longitude:-122.44, accuracy:6});
+    await page.click("#pin");
+    await page.getByText(/Pin set/).waitFor();
+    await page.fill("[name=name]", "Mobile user");
+    await page.fill("[name=phone]", "2535550100");
+    await page.fill("[name=email]", "c@example.test");
+    await page.fill("[name=password]", password);
+    await next();
+    await page.waitForSelector('[aria-valuenow="86"]');
+    await page.check("[name=authorized]");
+    await next();
+    await page.waitForSelector('[aria-valuenow="100"]');
+    await page.click(".success a");
+    await page.waitForSelector("#tracking article");
+    const mobile = (await c("state")).jobs.find(
+      (j) => j.name === "Mobile user",
     );
-    await page.locator("#booking select").first().selectOption("iPhone");
-    await page
-      .locator("#booking select")
-      .nth(1)
-      .selectOption("iPhone 18 Pro Max");
-    await page.locator("#booking select").nth(2).selectOption("512 GB");
-    await page.locator("#booking [name=email]").fill("c@example.test");
-    await page.locator("#booking [name=password]").fill(password);
-    await page
-      .locator("#booking form")
-      .last()
-      .evaluate((f) => f.requestSubmit());
-    await page.getByRole("button", { name: "Request appointment →" }).waitFor();
-    await page.locator("#booking [name=name]").fill("Mobile user");
-    await page.locator("#booking [name=phone]").fill("2535550100");
-    await page
-      .locator("[name=slot]")
-      .first()
-      .evaluate((x) => x.click());
-    await page.locator("[name=authorized]").check();
-    await page
-      .locator("#booking form")
-      .first()
-      .evaluate((f) => f.requestSubmit());
-    await page.waitForSelector("text=iPhone 18 Pro Max · 512 GB");
+    assert.equal(mobile.storage, "512 GB");
+    assert.equal(mobile.model, "iPhone 18 Pro Max");
     assert.ok(
       await page.evaluate(() => document.documentElement.scrollWidth <= 390),
     );
-    await page.context().clearCookies();
-    await page.goto(url + "/admin");
+    const customer = await browser.newPage({storageState: await page.context().storageState(), viewport:{width:390,height:844}});
+    await customer.goto(url + "/customer.html");
+    await page.goto(panelUrl);
     await page.fill("[name=email]", admin);
     await page.fill("[name=password]", password);
     // Use a fresh OTP window for the second staff session.
     await page.waitForTimeout(otp.remaining() + 100);
     await page.fill("[name=code]", otp.generate());
     await page.click("form button");
+    await page.waitForSelector("#search");
+    await page.fill("#search", "Mobile user");
+    await page.selectOption("#filter", "Requested");
+    assert.equal(await page.locator("article:visible").count(), 1);
+    assert.ok(
+      (await page.locator("article:visible").innerText()).includes("512 GB"),
+    );
+    await page.click('article:visible [data-extra="Confirmed"]');
+    await page.waitForSelector("article[data-status=Confirmed]");
+    assert.equal(
+      (await c("state")).jobs.find((j) => j.id === mobile.id).status,
+      "Confirmed",
+    );
+    const dispatch = page.locator('article[data-status="Confirmed"] form[data-action="dispatch"]');
+    if (!(await dispatch.isVisible())) await dispatch.locator("../summary").click();
+    await dispatch.locator("[name=rider]").fill("Demo rider");
+    await dispatch.locator("button").click();
+    const href = await page.locator('a[href*="/rider#"]').getAttribute("href");
+    const rider = await browser.newPage({permissions:["geolocation"],geolocation:{latitude:47.26,longitude:-122.45,accuracy:7},viewport:{width:390,height:844}});
+    await rider.goto(new URL(href,panelUrl).href);
+    await rider.click("#start");
+    await rider.locator("#state").filter({hasText:"Sharing"}).waitFor({timeout:8000});
+    await customer.waitForSelector(".live-trip svg",{timeout:14000});
+    page.once("dialog", d=>d.accept());
+    await page.getByText("Arrived for pickup",{exact:true}).first().click();
+    await rider.getByText("Assignment unavailable").waitFor({timeout:12000});
     await page.getByText("Services", { exact: true }).click();
     await page
       .locator("[name=image]")
@@ -223,5 +295,6 @@ try {
   }
 } finally {
   await browser?.close();
+  panel?.kill();
   p.kill();
 }

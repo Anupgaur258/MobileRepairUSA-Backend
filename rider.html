@@ -60,31 +60,52 @@
         padding: 14px;
         border-radius: 14px;
       }
+      input {width:100%;padding:14px;border:1px solid #bcc5cf;border-radius:12px;font:inherit;margin:8px 0 18px}
+      button {cursor:pointer}
+      a {display:inline-block;padding:12px 16px;background:#f9e7df;color:#822d0e;border-radius:14px;text-decoration:none;font-weight:650;margin:10px 6px 0 0}
+      #logout {background:transparent;color:#536173}
+      #error {color:#9e3310}
+      h2 {margin:6px 0 16px}
     </style>
   </head>
   <body>
     <main>
       <b>FIX<strong>TRIX</strong> / RIDER</b>
-      <h1 id="stage">Checking assignment…</h1>
-      <article>
+      <h1 id="stage">Delivery login</h1>
+      <article id="login">
+        <form id="signin">
+          <label>Assignment password<input id="password" type="password" autocomplete="current-password" required></label>
+          <button>Sign in</button>
+        </form>
+        <small style="margin-top:16px">Use the password your admin shared for this trip.</small>
+      </article>
+      <p id="error" role="alert"></p>
+      <article id="assignment" hidden>
         <small id="job"></small>
         <h2 id="name"></h2>
+        <p id="eta"></p>
+        <button id="accept">Accept assignment</button>
+        <div id="contact" hidden>
+        <small>Customer</small>
+        <h2 id="customer"></h2>
         <small>Customer address</small>
         <address id="address"></address>
-        <p id="eta"></p>
+        <a id="call">Call customer</a><a id="map" target="_blank" rel="noreferrer">Directions</a>
         <p>
-          Share your location only for this trip. FIXTRIX staff and the customer
+          Share your location only for this trip. The admin and the customer
           can see your latest GPS position. Keep this page open and your screen
           awake.
         </p>
         <p role="status" id="state">Location sharing is off.</p>
         <button id="start" hidden>Allow & share live location</button>
         <button id="stop" hidden>Stop sharing</button>
+        </div>
+        <button id="logout">Sign out</button>
       </article>
     </main>
     <script>
       const el = (id) => document.getElementById(id);
-      const [id, token] = location.hash.slice(1).split("/");
+      let id, token, timer;
       let watch = null,
         active = false,
         generation = 0,
@@ -116,11 +137,20 @@
       async function checkTrip() {
         try {
           const trip = await post("riderInfo");
-          ready = true;
+          el("error").textContent = "";
+          ready = trip.accepted;
+          el("assignment").hidden = false;
+          el("accept").hidden = ready;
+          el("contact").hidden = !ready;
+          if (ready) {
+            el("customer").textContent = trip.customer;
+            el("call").href = "tel:" + trip.phone.replace(/[^+0-9]/g, "");
+            el("map").href = "https://www.google.com/maps/dir/?api=1&destination=" + encodeURIComponent(trip.address);
+          }
           el("stage").textContent = trip.status;
           el("job").textContent = trip.id;
           el("name").textContent = trip.rider;
-          el("address").textContent = trip.address;
+          el("address").textContent = trip.address || "";
           el("eta").textContent =
             "ETA · " +
             new Date(trip.eta).toLocaleTimeString("en-US", {
@@ -132,7 +162,7 @@
           el("start").hidden = active;
         } catch (e) {
           if (e instanceof TypeError) {
-            say("Connection lost. Retrying…");
+            el("error").textContent = ("Connection lost. Retrying…");
             return;
           }
           ready = false;
@@ -141,6 +171,12 @@
           for (const k of ["address", "eta", "name", "job"])
             el(k).textContent = "";
           clearInterval(timer);
+          el("assignment").hidden = true;
+          el("login").hidden = false;
+          el("error").textContent = e.message;
+          el("customer").textContent = "";
+          for (const key of ["map","call"]) el(key).removeAttribute("href");
+          id = token = undefined;
         }
       }
       el("start").onclick = () => {
@@ -192,8 +228,27 @@
       };
       el("stop").onclick = () => halt("Location sharing stopped.");
       addEventListener("pagehide", () => halt("Location sharing stopped."));
-      const timer = setInterval(checkTrip, 6000);
-      checkTrip();
+      el("signin").onsubmit = async e => {
+        e.preventDefault();
+        el("error").textContent = "";
+        try {
+          ({id,token} = await post("riderLogin", {password:el("password").value.trim()}));
+          el("signin").reset();
+          el("login").hidden = true;
+          clearInterval(timer);
+          timer = setInterval(checkTrip, 6000);
+          await checkTrip();
+        } catch (err) { el("error").textContent = err.message; }
+      };
+      el("accept").onclick = async () => {
+        el("accept").disabled = true;
+        try {
+          await post("riderAccept");
+          await checkTrip();
+        } catch (err) { el("error").textContent = err.message; }
+        finally { el("accept").disabled = false; }
+      };
+      el("logout").onclick = () => { halt(""); location.reload(); };
     </script>
   </body>
 </html>

@@ -14,7 +14,7 @@ npm.cmd run setup -- owner@example.com
 npm.cmd start
 ```
 
-Skip setup in the current workspace. Backend/.env already contains a randomly generated password and authenticator secret for owner@fixtrix.local. Open it privately. Add ADMIN_TOTP manually as a time-based key in your authenticator app. Use ADMIN_EMAIL, ADMIN_PASSWORD and a current six-digit code at http://localhost:4100/admin. Each code works once. Use a separate browser profile for a customer at http://localhost:4100. Server restart signs everyone out. For new installations run setup once, before accepting registrations. Never commit .env or data.
+Skip setup in the current workspace. Backend/.env already contains a randomly generated password for owner@fixtrix.local. Open it privately. Use ADMIN_EMAIL and ADMIN_PASSWORD at http://localhost:4100/admin. Use a separate browser profile for a customer at http://localhost:4100. Server restart signs everyone out. For new installations run setup once, before accepting registrations. Never commit .env or data.
 
 For frontend hot reload run npm.cmd run dev in Frontend alongside the default API. Use port 4100 for Stripe returns and the staff console. Rebuild Frontend after changing its settings. Run npm.cmd test in Backend for the isolated API suite or node test.mjs --browser with Edge installed for the mobile check. Tests use separate data/test-* directories and generated credentials.
 
@@ -42,8 +42,8 @@ The seven steps are device, model, storage, repair, time, contact details and re
 
 Use one shared HTTPS backend on all devices. Localhost works for testing on one machine. The standalone static demo has no shared tracking.
 
-For each trip enter the rider name and estimated minutes. Send the private link only to that rider. Anyone with the link can see the destination and submit GPS updates. Replace the link if reassigned or exposed. The rider opens the page, starts sharing, allows location and keeps the page in the foreground. They can stop at any time.
+Enter the rider name, phone and ETA. Copy login details and share privately with that rider. Each password opens one assignment at /rider. Reassign to revoke access. After acceptance both sides can call each other. The rider can open directions in Google Maps and opt into live GPS while the page stays open. Mark arrival in Admin to close access.
 
-Customers open My repairs. A pin added at the service address during booking enables straight-line distance. Staff can adjust the arrival estimate during the trip. There is no traffic routing or third-party map service.
+Customers open My repairs. A pin added at the service address during booking enables straight-line distance. Staff can adjust the arrival estimate during the trip. The customer tracking view does not estimate traffic.
 
 Mark arrival only after verifying it. This closes the link and clears the latest position. A fresh link is required for return delivery. GPS fixes expire after 60 seconds. Links expire after eight hours or a server restart. Reissue a link from the active job if needed.

@@ -1,11 +1,9 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { TOTP } from "otpauth";
 import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
-const otp = new TOTP(),
-  password = randomUUID(),
+const password = randomUUID(),
   admin = "admin@example.test";
 const url = "http://127.0.0.1:4391";
 const p = spawn(process.execPath, ["server.mjs"], {
@@ -17,7 +15,6 @@ const p = spawn(process.execPath, ["server.mjs"], {
     TEST_MODE: "yes",
     ADMIN_EMAIL: admin,
     ADMIN_PASSWORD: password,
-    ADMIN_TOTP: otp.secret.base32,
   },
   stdio: ["ignore", "pipe", "inherit"],
 });
@@ -47,8 +44,8 @@ try {
   const c = client(),
     a = client(),
     other = client();
-  await a("login", { email: admin, password, code: "bad" }, false);
-  await a("login", { email: admin, password, code: otp.generate() });
+  await a("login", { email: admin, password: password + "wrong" }, false);
+  await a("login", { email: admin, password });
   await c("register", { email: "c@example.test", password });
   await other("register", { email: "other@example.test", password });
   await a("service", { title: "Glass", description: "Screen", amount: 123 });
@@ -87,7 +84,7 @@ try {
   await c("status", { id, status: "Confirmed" }, false);
   const status = (status, fields = {}, ok = true) =>
     a("status", { id, status, ...fields }, ok);
-  const dispatch = { id, rider: "Taylor", minutes: 25 };
+  const dispatch = { id, rider: "Taylor", riderPhone: "2535550110", minutes: 25 };
   await a("dispatch", dispatch, false);
   await status("Confirmed");
   await c("dispatch", dispatch, false);
@@ -96,8 +93,16 @@ try {
   async function sendRider(stage) {
     await a("dispatch", dispatch);
     const trip = (await a("follow")).find((x) => x.id === id).trip;
-    const token = trip.link.split("/").at(-1);
-    const access = { id, token };
+    await rider("riderLogin", {password:"wrong"}, false);
+    const access = await rider("riderLogin", {password:trip.password});
+    const pending = await rider("riderInfo", access);
+    assert.equal(pending.address, undefined);
+    assert.equal(pending.phone, undefined);
+    assert.equal((await c("follow"))[0].trip.password, undefined);
+    await a("arrive", {id}, false);
+    await rider("riderAccept", access);
+    assert.equal((await rider("riderInfo", access)).phone, details.phone);
+    assert.equal((await c("follow"))[0].trip.phone, dispatch.riderPhone);
     assert.equal((await rider("riderInfo", access)).status, stage);
     await rider("riderInfo", { id, token: "invalid" }, false);
     const loc = {
@@ -119,6 +124,7 @@ try {
     await c("arrive", { id }, false);
     await a("arrive", { id });
     await rider("riderInfo", access, false);
+    await rider("riderLogin", {password:trip.password}, false);
     assert.equal((await c("follow"))[0].trip, null);
   }
   await sendRider("Out for pickup");
@@ -126,7 +132,15 @@ try {
   for (const daysToRepair of [0, 16, 1.5])
     await a("duration", { id, daysToRepair }, false);
   await a("duration", { id, daysToRepair: 4 });
-  await a("report", { id, condition: "Broken glass" });
+  const photo = "data:image/png;base64,AAAA";
+  await a("report", { id, condition: "Broken glass", photo });
+  const dashboard = await a("state");
+  assert.equal(dashboard.pending, 0);
+  assert.equal(dashboard.jobs[0].photo, undefined);
+  assert.equal(dashboard.jobs[0].hasPhoto, true);
+  assert.equal((await a("inspectionPhoto", {id})).photo, photo);
+  await other("inspectionPhoto", {id}, false);
+  assert.equal((await c("state")).jobs[0].photo, photo);
   await status("Quoted", { quote: 125 });
   await status("Repairing", {}, false);
   await c("approve", { id, quote: 125 });
@@ -139,6 +153,7 @@ try {
   });
   await status("Ready");
   await status("Completed", { cash: true }, false);
+  assert.equal((await c("state")).jobs[0].invoice, undefined);
   await sendRider("Out for delivery");
   await status("Completed", { cash: true });
   await c("message", { id, text: "Thank you" });
@@ -147,6 +162,12 @@ try {
   const state = await c("state");
   assert.ok(state.jobs[0].warranty);
   assert.ok(state.jobs[0].deliveredAt);
+  const invoice = state.jobs[0].invoice;
+  assert.equal(invoice.number, "INV-" + id);
+  assert.equal(invoice.totalCents, 12500);
+  assert.equal(invoice.paidCents, 12500);
+  assert.equal(invoice.issuedAt, state.jobs[0].deliveredAt);
+  await status("Completed", { cash: true }, false);
   assert.equal(state.jobs[0].payments[0].cents, 12500);
   assert.equal(state.reviews[0], "Good service");
   const refund = { id, payment: state.jobs[0].payments[0].id, returned: true };
@@ -154,6 +175,7 @@ try {
   await a("refund", refund);
   await a("refund", refund, false);
   assert.equal((await c("state")).jobs[0].payments[1].cents, -12500);
+  assert.deepEqual((await c("state")).jobs[0].invoice, invoice);
   await c("cancel", await c("book", details));
   await a("item", {
     title: "Screen",
@@ -195,7 +217,11 @@ try {
     await next();
     await choice("512 GB");
     await next();
-    await page.click("[data-k=service]");
+    await choice("other-repair");
+    await page.fill("[name=otherIssue]", "Phone keeps restarting");
+    await next();
+    await page.click("#back");
+    assert.equal(await page.inputValue("[name=otherIssue]"), "Phone keeps restarting");
     await next();
     await page.click("[data-k=day]");
     await page.click("[data-k=time]");
@@ -220,6 +246,8 @@ try {
     const mobile = (await c("state")).jobs.find(
       (j) => j.name === "Mobile user",
     );
+    assert.equal(mobile.issue,"Other: Phone keeps restarting");
+    assert.equal(mobile.estimate,null);
     assert.equal(mobile.storage, "512 GB");
     assert.equal(mobile.model, "iPhone 18 Pro Max");
     assert.ok(
@@ -230,9 +258,7 @@ try {
     await page.goto(panelUrl);
     await page.fill("[name=email]", admin);
     await page.fill("[name=password]", password);
-    // Use a fresh OTP window for the second staff session.
-    await page.waitForTimeout(otp.remaining() + 100);
-    await page.fill("[name=code]", otp.generate());
+    assert.equal(await page.locator("[name=code]").count(), 0);
     await page.click("form button");
     await page.waitForSelector("#search");
     await page.fill("#search", "Mobile user");
@@ -250,17 +276,23 @@ try {
     const dispatch = page.locator('article[data-status="Confirmed"] form[data-action="dispatch"]');
     if (!(await dispatch.isVisible())) await dispatch.locator("../summary").click();
     await dispatch.locator("[name=rider]").fill("Demo rider");
+    await dispatch.locator("[name=riderPhone]").fill("2535550110");
     await dispatch.locator("button").click();
-    const href = await page.locator('a[href*="/rider#"]').getAttribute("href");
+    const href = await page.locator('a[href="/rider"]').getAttribute("href");
     const rider = await browser.newPage({permissions:["geolocation"],geolocation:{latitude:47.26,longitude:-122.45,accuracy:7},viewport:{width:390,height:844}});
     await rider.goto(new URL(href,panelUrl).href);
+    await rider.fill("#password", await page.locator(".trip code").first().textContent());
+    await rider.click("#signin button");
+    await rider.click("#accept");
+    await rider.waitForSelector("#call");
     await rider.click("#start");
     await rider.locator("#state").filter({hasText:"Sharing"}).waitFor({timeout:8000});
+    await customer.waitForSelector('.live-trip a[href="tel:2535550110"]',{timeout:14000});
     await customer.waitForSelector(".live-trip svg",{timeout:14000});
     page.once("dialog", d=>d.accept());
     await page.getByText("Arrived for pickup",{exact:true}).first().click();
     await rider.getByText("Assignment unavailable").waitFor({timeout:12000});
-    await page.getByText("Services", { exact: true }).click();
+    await page.getByRole("button", { name: "Add Pricing", exact: true }).click();
     await page
       .locator("[name=image]")
       .first()

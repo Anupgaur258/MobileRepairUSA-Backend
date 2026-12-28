@@ -6,42 +6,91 @@ import {
   scryptSync,
   timingSafeEqual,
 } from "node:crypto";
-import { readFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, mkdirSync, existsSync, statfsSync, statSync } from "node:fs";
 import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import Stripe from "stripe";
-import { TOTP, Secret } from "otpauth";
 
 process.chdir(fileURLToPath(new URL(".", import.meta.url)));
 if (!process.env.TEST_MODE && existsSync(".env")) process.loadEnvFile(".env");
 const env = process.env,
   port = Number(env.PORT || 4100),
   origin = env.PUBLIC_URL || "http://localhost:" + port;
+const Stripe = env.STRIPE_KEY ? (await import("stripe")).default : null;
 const admin = env.ADMIN_EMAIL?.toLowerCase(),
   stripe = env.STRIPE_KEY && new Stripe(env.STRIPE_KEY);
 const data = env.DATA_DIR || "data";
 mkdirSync(data, { recursive: true });
-const db = new DatabaseSync(data + "/shop.db");
-db.exec(
-  "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(kind TEXT,id TEXT PRIMARY KEY,value TEXT)",
-);
-const all = (k) =>
-  db
-    .prepare("select value from records where kind=? order by rowid desc")
-    .all(k)
-    .map((x) => JSON.parse(x.value));
-const get = (id) =>
-  JSON.parse(
-    db.prepare("select value from records where id=?").get(id)?.value || "null",
-  );
-function save(k, x) {
-  db.prepare(
-    "insert into records values(?,?,?) on conflict(id) do update set value=excluded.value where kind=excluded.kind",
-  ).run(k, x.id, JSON.stringify(x));
-  return x;
+const uri = env.MONGODB_URI;
+const channels = {
+  email: !!(env.RESEND_KEY && env.EMAIL_FROM),
+  sms: !!(env.TWILIO_SID && env.TWILIO_TOKEN && env.SMS_FROM),
+  whatsapp: !!(env.TWILIO_SID && env.TWILIO_TOKEN && env.WHATSAPP_FROM),
+};
+// SQLite has a single writer. Keep only polling and scheduling fields in memory.
+const summaries = new Map();
+function indexJob(j) {
+  const { id, email, status, slot, checkout, reminded, published, review } = j;
+  summaries.set(id, { id, email, status, slot, checkout, reminded, published, review, events: j.history.length });
 }
-const remove = (id) => db.prepare("delete from records where id=?").run(id);
-if (!get("seed")) {
+function jobList() {
+  return db ? Array.from(summaries.values()).reverse() : all("job");
+}
+const db = uri ? null : new DatabaseSync(data + "/shop.db");
+let records;
+if (uri) {
+  const { MongoClient, ObjectId } = await import("mongodb");
+  const client = new MongoClient(uri, { serverSelectionTimeoutMS: 10000 });
+  const collection = client.db().collection("records");
+  await collection.createIndex({ kind: 1, sequence: -1 });
+  records = {
+    async all(kind) {
+      const rows = await collection
+        .find({ kind })
+        .sort({ sequence: -1 })
+        .toArray();
+      return rows.map((row) => row.value);
+    },
+    async get(id) {
+      if (typeof id !== "string") return null;
+      return (await collection.findOne({ _id: id }))?.value ?? null;
+    },
+    async save(kind, value) {
+      await collection.updateOne(
+        { _id: value.id, kind },
+        { $set: { value }, $setOnInsert: { sequence: new ObjectId() } },
+        { upsert: true },
+      );
+      return value;
+    },
+    remove: (id) => collection.deleteOne({ _id: id }),
+  };
+} else {
+  db.exec(
+    "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(kind TEXT,id TEXT PRIMARY KEY,value TEXT)",
+  );
+  for (const row of db.prepare("select value from records where kind='job' order by rowid").iterate()) indexJob(JSON.parse(row.value));
+  const all = (k) =>
+    db
+      .prepare("select value from records where kind=? order by rowid desc")
+      .all(k)
+      .map((x) => JSON.parse(x.value));
+  const get = (id) =>
+    JSON.parse(
+      db.prepare("select value from records where id=?").get(id)?.value ||
+        "null",
+    );
+  function save(k, x) {
+    db.prepare(
+      "insert into records values(?,?,?) on conflict(id) do update set value=excluded.value where kind=excluded.kind",
+    ).run(k, x.id, JSON.stringify(x));
+    if (k === "job") indexJob(x);
+    return x;
+  }
+  const remove = (id) => db.prepare("delete from records where id=?").run(id);
+  records = { all, get, save, remove };
+}
+const { all, get, save, remove } = records;
+if (!(await get("seed"))) {
   for (const [title, amount] of [
     ["Diagnostic", 39],
     ["Liquid damage inspection", 69],
@@ -50,13 +99,13 @@ if (!get("seed")) {
     ["Battery replacement", 79],
     ["Screen replacement", 149],
   ])
-    save("service", {
+    await save("service", {
       id: randomUUID(),
       title,
       amount,
       description: "Starting estimate â€¢ parts and labor",
     });
-  save("meta", { id: "seed" });
+  await save("meta", { id: "seed" });
 }
 const check = (ok, message = "Invalid request") => {
   if (!ok) throw { message, public: true };
@@ -124,26 +173,35 @@ function tracking(j, staff) {
   if (!t) return null;
   return {
     position: t.position || null,
-    ...(staff ? { link: "/rider#" + j.id + "/" + t.token } : {}),
+    accepted: !!t.accepted,
+    ...(t.accepted ? { phone: t.phone } : {}),
+    ...(staff ? { link: "/rider", password: t.password } : {}),
   };
 }
-function riderApi(b) {
+async function riderApi(b) {
   const t = activeTrip(b.id);
   check(
     t && t.token === b.token,
     "Trip closed or link expired. Stop sharing and contact FIXTRIX.",
   );
+  if (b.action === "riderAccept") {
+    check(!t.accepted, "Already accepted");
+    t.accepted = true;
+    return {};
+  }
   if (b.action === "riderInfo") {
-    const j = get(b.id);
+    const j = await get(b.id);
     check(j && moving.includes(j.status));
     return {
       id: j.id,
       rider: j.rider,
-      address: j.address,
+      accepted: !!t.accepted,
+      ...(t.accepted ? { address: j.address, customer: j.name, phone: j.phone } : {}),
       eta: j.eta,
       status: j.status,
     };
   }
+  check(t.accepted, "Accept your assignment first");
   if (b.action === "riderStop") {
     delete t.position;
     return {};
@@ -165,9 +223,9 @@ function riderApi(b) {
   return {};
 }
 const closed = ["Cancelled", "Rejected", "Completed"];
-function settings() {
+async function settings() {
   return (
-    get("studio") || {
+    (await get("studio")) || {
       phone: "",
       email: "",
       address: "",
@@ -179,10 +237,10 @@ function settings() {
     }
   );
 }
-function slots() {
-  const config = settings();
+async function slots() {
+  const config = await settings();
   const busy = new Set(
-    all("job")
+    (await jobList())
       .filter((j) => !closed.includes(j.status))
       .map((j) => j.slot),
   );
@@ -202,8 +260,7 @@ function slots() {
 }
 const sessions = new Map(),
   attempts = new Map();
-let lastOtp = -1;
-function auth(b, ip) {
+async function auth(b, ip) {
   const email = field(b.email).toLowerCase(),
     pw = field(b.password);
   check(
@@ -215,26 +272,18 @@ function auth(b, ip) {
   attempts.set(ip, count + 1);
   const staff = email === admin;
   const id = "user:" + email;
-  let u = get(id);
+  let u = await get(id);
   if (staff) {
     check(
       b.action === "login" &&
         env.ADMIN_PASSWORD &&
-        env.ADMIN_TOTP &&
         pw === env.ADMIN_PASSWORD,
       "Check admin settings or credentials",
     );
-    const otp = new TOTP({ secret: Secret.fromBase32(env.ADMIN_TOTP) });
-    const counter = otp.counter();
-    check(
-      otp.validate({ token: String(b.code) }) === 0 && counter > lastOtp,
-      "Enter a fresh authenticator code",
-    );
-    lastOtp = counter;
   } else if (b.action === "register") {
     check(!u, "Email unavailable");
     const salt = randomBytes(16).toString("hex");
-    u = save("user", {
+    u = await save("user", {
       id,
       email,
       salt,
@@ -256,9 +305,9 @@ setInterval(() => {
   for (const [id, u] of sessions)
     if (u.expires < Date.now()) sessions.delete(id);
 }, 300000);
-function update(j, event) {
+async function update(j, event) {
   j.history.push({ event, at: stamp() });
-  save("job", j);
+  await save("job", j);
   const text =
     "FIXTRIX " +
     j.id +
@@ -270,11 +319,11 @@ function update(j, event) {
     origin +
     "/tracking";
   for (const channel of [
-    "email",
-    ...(j.sms ? ["sms"] : []),
-    ...(j.whatsapp ? ["whatsapp"] : []),
+    ...(channels.email ? ["email"] : []),
+    ...(channels.sms && j.sms ? ["sms"] : []),
+    ...(channels.whatsapp && j.whatsapp ? ["whatsapp"] : []),
   ])
-    save("notice", {
+    await save("notice", {
       id: randomUUID(),
       channel,
       to: channel === "email" ? j.email : j.phone,
@@ -285,10 +334,10 @@ function update(j, event) {
 }
 let sending = false;
 async function deliver() {
-  if (sending) return;
+  if (sending || !Object.values(channels).some(Boolean)) return;
   sending = true;
   try {
-    for (const n of all("notice")) {
+    for (const n of await all("notice")) {
       if (n.tries >= 5) continue;
       const email = n.channel === "email",
         wa = n.channel === "whatsapp";
@@ -336,12 +385,12 @@ async function deliver() {
           },
         );
         if (response.ok) {
-          remove(n.id);
+          await remove(n.id);
           continue;
         }
       } catch {}
       n.tries++;
-      save("notice", n);
+      await save("notice", n);
     }
   } finally {
     sending = false;
@@ -362,17 +411,19 @@ async function sync(j) {
         at: stamp(),
       });
       delete j.checkout;
-      update(j, "Payment received $" + session.amount_total / 100);
+      await update(j, "Payment received $" + session.amount_total / 100);
     } else if (session.status === "expired") {
       delete j.checkout;
-      save("job", j);
+      await save("job", j);
     }
   } finally {
     locks.delete(j.id);
   }
 }
 async function tick() {
-  for (const j of all("job")) {
+  for (const row of await jobList()) {
+    if (!row.checkout && row.status !== "Confirmed") continue;
+    const j = db ? await get(row.id) : row;
     if (j.checkout && stripe) await sync(j).catch(() => {});
     if (
       j.status === "Confirmed" &&
@@ -380,20 +431,32 @@ async function tick() {
       j.reminded !== j.slot
     ) {
       j.reminded = j.slot;
-      update(j, "Appointment tomorrow");
+      await update(j, "Appointment tomorrow");
     }
   }
   await deliver();
 }
-setInterval(tick, 60000);
-function snapshot(u) {
-  const jobs = all("job");
+// Keep read-modify-write operations ordered on the local test server.
+let pending = Promise.resolve();
+function run(task) {
+  if (!uri) return task();
+  const result = pending.then(task);
+  pending = result.catch(() => {});
+  return result;
+}
+setInterval(
+  () => run(tick).catch(() => console.error("Background update failed")),
+  60000,
+);
+async function snapshot(u) {
+  const jobs = await jobList();
   const base = {
-    studio: settings(),
-    services: all("service"),
-    slots: slots(),
+    studio: await settings(),
+    services: await all("service"),
+    slots: await slots(),
     reviews: jobs.filter((j) => j.published).map((j) => j.review),
     payments: !!stripe,
+    channels,
   };
   if (!u) return base;
   Object.assign(base, {
@@ -401,16 +464,23 @@ function snapshot(u) {
     staff: u.staff,
     jobs: jobs
       .filter((j) => u.staff || j.email === u.email)
-      .map((j) => ({ ...j, trip: tracking(j, u.staff) })),
+      .map((row) => {
+        const j = db ? get(row.id) : row;
+        if (u.staff && j.photo) {
+          j.hasPhoto = true;
+          delete j.photo;
+        }
+        return { ...j, trip: tracking(j, u.staff) };
+      }),
   });
   if (u.staff)
     Object.assign(base, {
-      customers: all("user").map(({ email, disabled }) => ({
+      customers: (await all("user")).map(({ email, disabled }) => ({
         email,
         disabled,
       })),
-      items: all("item"),
-      pending: all("notice").length,
+      items: await all("item"),
+      pending: (await all("notice")).length,
       integrations: {
         Stripe: !!stripe,
         Email: !!(env.RESEND_KEY && env.EMAIL_FROM),
@@ -424,17 +494,28 @@ async function api(b, req, res) {
   const a = b.action,
     token = req.headers.cookie?.match(/(?:^|; )fx=([^;]+)/)?.[1];
   let u = sessions.get(token);
-  if (u && (u.expires < Date.now() || get("user:" + u.email)?.disabled))
+  if (u && (u.expires < Date.now() || (await get("user:" + u.email))?.disabled))
     u = null;
   if (a === "state") return snapshot(u);
-  if (["riderInfo", "riderStop", "riderLocation"].includes(a))
+  if (a === "riderLogin") {
+    const key = "rider:" + req.socket.remoteAddress;
+    const count = attempts.get(key) || 0;
+    check(count < 25, "Try again in a few minutes");
+    for (const id of trips.keys()) {
+      const t = activeTrip(id);
+      if (t && t.password === b.password) return { id, token: t.token };
+    }
+    attempts.set(key, count + 1);
+    check(false, "Incorrect or expired assignment password");
+  }
+  if (["riderAccept", "riderInfo", "riderStop", "riderLocation"].includes(a))
     return riderApi(b);
   if (a === "logout") {
     sessions.delete(token);
     return {};
   }
   if (["login", "register"].includes(a)) {
-    const key = auth(b, req.socket.remoteAddress);
+    const key = await auth(b, req.socket.remoteAddress);
     res.setHeader(
       "Set-Cookie",
       "fx=" +
@@ -447,11 +528,11 @@ async function api(b, req, res) {
   check(u, "Please sign in again");
   const staff = u.staff;
   if (a === "follow") {
-    const jobs = all("job").filter((j) => staff || j.email === u.email);
+    const jobs = (await jobList()).filter((j) => staff || j.email === u.email);
     return jobs.map((j) => ({
       id: j.id,
       status: j.status,
-      events: j.history.length,
+      events: j.events ?? j.history.length,
       trip: tracking(j, staff),
     }));
   }
@@ -494,7 +575,7 @@ async function api(b, req, res) {
         /^https:\/\/(www\.)?instagram\.com\/[\w.]+\/?$/i.test(instagram),
       "Use your full Instagram profile URL",
     );
-    save("meta", {
+    await save("meta", {
       id: "studio",
       phone,
       email,
@@ -508,19 +589,19 @@ async function api(b, req, res) {
     return {};
   }
   if (staff && a === "customer") {
-    const c = get("user:" + field(b.email));
+    const c = await get("user:" + field(b.email));
     check(c);
     c.disabled = !c.disabled;
-    save("user", c);
+    await save("user", c);
     for (const [k, s] of sessions) if (s.email === c.email) sessions.delete(k);
     return {};
   }
   if (staff && ["service", "item"].includes(a)) {
-    const old = all(a).find((x) => x.id === b.id);
+    const old = (await all(a)).find((x) => x.id === b.id);
     check(!b.id || old);
     if (b.delete) {
       check(old);
-      remove(old.id);
+      await remove(old.id);
       return {};
     }
     const x = {
@@ -539,11 +620,14 @@ async function api(b, req, res) {
       );
       Object.assign(x, { qty: +b.qty, type: b.type });
     }
-    save(a, x);
+    await save(a, x);
     return {};
   }
   if (a === "book") {
-    const service = all("service").find((s) => s.id === b.service);
+    const service =
+      b.service === "other-repair"
+        ? { title: "Other: " + field(b.otherIssue, 500), amount: null }
+        : (await all("service")).find((s) => s.id === b.service);
     check(
       service && b.authorized && !staff,
       "Choose a service and authorize inspection with a customer account",
@@ -553,7 +637,7 @@ async function api(b, req, res) {
       "The price changed. Review the updated estimate before booking.",
     );
     check(
-      slots().includes(b.slot),
+      (await slots()).includes(b.slot),
       "Time unavailable. Refresh and select another slot.",
     );
     check(["Drop-off", "Pickup"].includes(b.method));
@@ -572,8 +656,8 @@ async function api(b, req, res) {
       destination: b.destination ? point(b.destination) : null,
       slot: b.slot,
       authorized: stamp(),
-      sms: !!b.sms,
-      whatsapp: !!b.whatsapp,
+      sms: channels.sms && !!b.sms,
+      whatsapp: channels.whatsapp && !!b.whatsapp,
       status: "Requested",
       payments: [],
       history: [],
@@ -587,10 +671,9 @@ async function api(b, req, res) {
       );
     return update(j, "Booking requested");
   }
-  const j = all("job").find(
-    (x) => x.id === b.id && (staff || u.email === x.email),
-  );
-  check(j && !locks.has(j.id), "Repair unavailable. Retry shortly.");
+  const j = typeof b.id === "string" && b.id.startsWith("FX-") ? await get(b.id) : null;
+  check(j && (staff || u.email === j.email) && !locks.has(j.id), "Repair unavailable. Retry shortly.");
+  if (staff && a === "inspectionPhoto") return { photo: j.photo };
   const early = ["Requested", "Confirmed"].includes(j.status);
   if (staff && a === "dispatch") {
     const pickup = j.status === "Confirmed" && j.method === "Pickup";
@@ -607,7 +690,11 @@ async function api(b, req, res) {
     j.rider = field(b.rider, 60);
     j.eta = new Date(Date.now() + minutes * 60000).toISOString();
     if (!moving.includes(j.status)) j.status = pickup ? moving[0] : moving[1];
+    const phone = field(b.riderPhone, 30).replace(/[ ()-]/g, "");
+    check(/^\+?\d{7,15}$/.test(phone), "Enter the rider phone number");
     trips.set(j.id, {
+      phone,
+      password: randomBytes(8).toString("hex"),
       token: randomBytes(32).toString("hex"),
       expiry: Date.now() + 8 * 3600000,
     });
@@ -623,6 +710,7 @@ async function api(b, req, res) {
     return update(j, "Updated arrival estimate · " + minutes + " min");
   }
   if (staff && a === "arrive" && moving.includes(j.status)) {
+    check(activeTrip(j.id)?.accepted, "Rider must accept first");
     j.status =
       j.status === moving[0] ? "Arrived for pickup" : "Arrived for delivery";
     trips.delete(j.id);
@@ -664,11 +752,11 @@ async function api(b, req, res) {
   if (a === "review" && !staff && j.status === "Completed") {
     j.review = field(b.text, 500);
     j.published = false;
-    return save("job", j);
+    return await save("job", j);
   }
   if (a === "publish" && staff && j.review) {
     j.published = !j.published;
-    return save("job", j);
+    return await save("job", j);
   }
   if (a === "sync" && stripe) {
     await sync(j);
@@ -711,7 +799,7 @@ async function api(b, req, res) {
         cancel_url: origin + "/tracking",
       });
       j.checkout = s.id;
-      save("job", j);
+      await save("job", j);
       return { url: s.url };
     } finally {
       locks.delete(j.id);
@@ -723,7 +811,7 @@ async function api(b, req, res) {
       const session = await stripe.checkout.sessions.expire(j.checkout);
       check(session.status === "expired", "Refresh payment history");
       delete j.checkout;
-      save("job", j);
+      await save("job", j);
       return {};
     } finally {
       locks.delete(j.id);
@@ -760,7 +848,7 @@ async function api(b, req, res) {
     }
   }
   if (a === "cancel" && early) j.status = "Cancelled";
-  else if (a === "move" && early && slots().includes(b.slot)) {
+  else if (a === "move" && early && (await slots()).includes(b.slot)) {
     j.slot = b.slot;
     j.status = "Requested";
   } else if (
@@ -806,7 +894,19 @@ async function api(b, req, res) {
       j.warranty = new Date(Date.now() + 90 * 86400000)
         .toISOString()
         .slice(0, 10);
-      if (j.status === "Arrived for delivery") j.deliveredAt = stamp();
+      const issuedAt = stamp();
+      if (j.status === "Arrived for delivery") j.deliveredAt = issuedAt;
+      j.invoice = {
+        number: "INV-" + j.id,
+        issuedAt,
+        customer: j.name,
+        email: j.email,
+        device: [j.model, j.storage].filter(Boolean).join(" "),
+        service: j.issue,
+        totalCents: Math.round(j.quote * 100),
+        paidCents: paid(j),
+        warranty: j.warranty,
+      };
     }
     j.status = b.status;
     if (j.deliveredAt) return update(j, "Delivered · repair complete");
@@ -843,7 +943,9 @@ http
           check(size < 1600000, "Upload too large");
           body += c;
         }
-        res.end(JSON.stringify(await api(JSON.parse(body), req, res)));
+        res.end(
+          JSON.stringify(await run(() => api(JSON.parse(body), req, res))),
+        );
         return;
       }
       const isAdmin = path === "/admin" || path === "/admin/";
@@ -903,6 +1005,13 @@ http
   })
   .listen(port, env.HOST || "127.0.0.1", () => console.log(origin));
 async function archive() {
+  if (!db) return;
+  const disk = statfsSync(data);
+  const size = statSync(data + "/shop.db").size;
+  if (disk.bavail * disk.bsize < size + 2 * 1024 ** 3) {
+    console.error("Backup skipped due to low disk space. Check storage and copy the database off-site.");
+    return;
+  }
   await backup(db, data + "/backup-" + new Date().getUTCDay() + ".db");
 }
 archive().catch(console.error);

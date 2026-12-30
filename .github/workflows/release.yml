@@ -1,0 +1,165 @@
+name: FIXTRIX production release
+on:
+  workflow_run:
+    workflows: ["FIXTRIX Backend CI"]
+    types: [completed]
+    branches: [main]
+  # Frontend and Admin are separate repositories. Keep SSH secrets here only.
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Build and promote the three verified main revisions
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: fixtrix-release-${{ github.event_name == 'workflow_dispatch' && 'manual' || 'auto' }}
+  cancel-in-progress: false
+jobs:
+  revisions:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_sha == github.sha))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      frontend: ${{ steps.refs.outputs.frontend }}
+      admin: ${{ steps.refs.outputs.admin }}
+      backend: ${{ steps.refs.outputs.backend }}
+      key: ${{ steps.refs.outputs.key }}
+      build: ${{ steps.refs.outputs.build }}
+    steps:
+      - name: Resolve tested main revisions
+        id: refs
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_READ_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          newest=0
+          key=release
+          for pair in frontend:MobileRepairUSA backend:MobileRepairUSA-Backend admin:MobileRepairUSA-Admin; do
+            app=${pair%:*}
+            repo="Anupgaur258/${pair#*:}"
+            sha=$(gh api "repos/$repo/commits/main" --jq .sha)
+            [[ $sha =~ ^[a-f0-9]{40}$ ]]
+            if [[ $app == backend ]]; then test "$sha" = "$GITHUB_SHA"; fi
+            run=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$sha&per_page=1" --jq '.workflow_runs[0]')
+            if [[ $(jq -r .conclusion <<< "$run") != success ]]; then
+              echo "$app is not green yet. No promotion."
+              if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then exit 1; fi
+              exit 0
+            fi
+            updated=$(date -d "$(jq -r .updated_at <<< "$run")" +%s)
+            if (( updated > newest )); then newest=$updated; fi
+            key="$key-$sha"
+            echo "$app=$sha" >> "$GITHUB_OUTPUT"
+            echo "$app $sha" >> "$GITHUB_STEP_SUMMARY"
+          done
+          if [[ $GITHUB_EVENT_NAME != workflow_dispatch ]]; then
+            # Do not re-release old commits when their artifact expires.
+            if (( $(date +%s) - newest >= 7*86400 )); then exit 0; fi
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$key" --jq '.total_count')
+            if [[ $count != 0 ]]; then exit 0; fi
+          fi
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+  integration:
+    needs: revisions
+    if: always() && !cancelled() && needs.revisions.result == 'success' && needs.revisions.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Anupgaur258/MobileRepairUSA
+          path: frontend
+          ref: ${{ needs.revisions.outputs.frontend }}
+          token: ${{ secrets.RELEASE_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Anupgaur258/MobileRepairUSA-Admin
+          path: admin
+          ref: ${{ needs.revisions.outputs.admin }}
+          token: ${{ secrets.RELEASE_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Anupgaur258/MobileRepairUSA-Backend
+          path: backend
+          ref: ${{ needs.revisions.outputs.backend }}
+          token: ${{ secrets.RELEASE_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.24.0'
+      - name: Test the combined Linux release
+        run: |
+          set -euo pipefail
+          (cd frontend && npm ci && npm run lint && npm run build:live && npm test)
+          (cd admin && npm ci && npm run build && npm test)
+          cd backend
+          npm ci
+          node node_modules/playwright-core/cli.js install --with-deps chromium
+          TEST_BROWSER=chromium TEST_ADMIN_DIR=../admin node test.mjs --browser
+          cd ..
+          tar -czf release.tgz frontend/dist admin/index.html backend/server.mjs backend/media.mjs backend/rider.html backend/package.json backend/package-lock.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event_name == 'workflow_dispatch' && !inputs.deploy && 'dry-run' || needs.revisions.outputs.key }}
+          path: release.tgz
+          if-no-files-found: error
+          retention-days: 30
+
+  promote:
+    needs: [revisions, integration]
+    if: >-
+      always() && !cancelled() && needs.integration.result == 'success' &&
+      (github.event_name == 'workflow_run' || github.event_name == 'schedule' || inputs.deploy)
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency: fixtrix-production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.revisions.outputs.key }}
+      - name: Reject stale releases after approval
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_READ_TOKEN || github.token }}
+          TARGET: ${{ needs.revisions.outputs.key }}
+        run: |
+          set -euo pipefail
+          key=release
+          for repo in MobileRepairUSA MobileRepairUSA-Backend MobileRepairUSA-Admin; do
+            key="$key-$(gh api "repos/Anupgaur258/$repo/commits/main" --jq .sha)"
+          done
+          test "$key" = "$TARGET"
+      - name: Promote with pinned SSH host and verify public release
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          USERNAME: ${{ secrets.VPS_USER }}
+          PORT: ${{ secrets.VPS_PORT }}
+          KEY: ${{ secrets.VPS_DEPLOY_KEY }}
+          HOST_KEYS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [[ $USERNAME =~ ^[a-z][a-z0-9_-]*$ && $USERNAME != root && $HOST =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && $PORT =~ ^[0-9]+$ ]]
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$HOST_KEYS" > "$RUNNER_TEMP/hosts"
+          digest=$(sha256sum release.tgz | cut -d' ' -f1)
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/hosts" -o IdentitiesOnly=yes -i "$RUNNER_TEMP/key" -p "$PORT" "$USERNAME@$HOST" "promote $digest" < release.tgz
+          curl -fsS --max-time 15 https://fixtrix.net/admin -o admin.html
+          grep -q 'Admin Login' admin.html
+          curl -fsS --max-time 15 https://fixtrix.net/booking -o booking.html
+          grep -q 'Repair description (optional)' booking.html
+          if grep -q '#admin' booking.html; then exit 1; fi

@@ -12,6 +12,7 @@ on:
         default: false
 permissions:
   contents: read
+  actions: read
 jobs:
   verify:
     runs-on: ubuntu-24.04
@@ -25,12 +26,14 @@ jobs:
           node-version: '22.24.0'
       - run: npm ci
       - run: npm audit --audit-level=high
-      - run: python3 -m py_compile receive.py
+      - run: python3 -m py_compile receive.py backup.py
+      - run: python3 release_test.py
+      - run: node --check media.mjs
       - run: node --check server.mjs
       - run: npm test
 
   integration:
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -38,7 +41,7 @@ jobs:
       - name: Resolve tested main revisions
         id: refs
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_READ_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_READ_TOKEN || github.token }}
         run: |
           set -euo pipefail
           for pair in frontend:MobileRepairUSA backend:MobileRepairUSA-Backend admin:MobileRepairUSA-Admin; do
@@ -57,21 +60,21 @@ jobs:
           repository: Anupgaur258/MobileRepairUSA
           path: frontend
           ref: ${{ steps.refs.outputs.frontend }}
-          token: ${{ secrets.RELEASE_READ_TOKEN }}
+          token: ${{ secrets.RELEASE_READ_TOKEN || github.token }}
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Anupgaur258/MobileRepairUSA-Admin
           path: admin
           ref: ${{ steps.refs.outputs.admin }}
-          token: ${{ secrets.RELEASE_READ_TOKEN }}
+          token: ${{ secrets.RELEASE_READ_TOKEN || github.token }}
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Anupgaur258/MobileRepairUSA-Backend
           path: backend
           ref: ${{ steps.refs.outputs.backend }}
-          token: ${{ secrets.RELEASE_READ_TOKEN }}
+          token: ${{ secrets.RELEASE_READ_TOKEN || github.token }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -86,7 +89,7 @@ jobs:
           node node_modules/playwright-core/cli.js install --with-deps chromium
           TEST_BROWSER=chromium TEST_ADMIN_DIR=../admin node test.mjs --browser
           cd ..
-          tar -czf release.tgz frontend/dist admin/index.html backend/server.mjs backend/rider.html backend/package.json backend/package-lock.json
+          tar -czf release.tgz frontend/dist admin/index.html backend/server.mjs backend/media.mjs backend/rider.html backend/package.json backend/package-lock.json
       - uses: actions/upload-artifact@v4
         with:
           name: verified-release
@@ -95,6 +98,7 @@ jobs:
           retention-days: 1
 
   promote:
+    if: inputs.deploy
     needs: integration
     environment: production
     runs-on: ubuntu-24.04

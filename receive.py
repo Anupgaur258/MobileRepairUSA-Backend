@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path("/var/www/mbbrep")
 LIMIT = 32 * 1024 * 1024
-FILES = {"backend/server.mjs", "backend/rider.html", "backend/package.json",
+FILES = {"backend/server.mjs", "backend/media.mjs", "backend/rider.html", "backend/package.json",
          "backend/package-lock.json", "admin/index.html"}
 
 
@@ -74,8 +74,12 @@ def main():
     current = ROOT / "current"
     if not command or not os.getuid() or not current.is_symlink():
         raise SystemExit("Unprepared host or invalid request")
-    lock = (ROOT / "releases/.lock").open("a")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with (ROOT / "releases/.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        promote(command, current)
+
+
+def promote(command, current):
     old = current.resolve(strict=True)
     if old.parent != ROOT / "releases" or not (old / "backend/server.mjs").is_file():
         raise SystemExit("Missing rollback target")
@@ -88,6 +92,8 @@ def main():
     subprocess.run(["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
                    cwd=stage / "backend", check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     stage.chmod(0o755)
+    # A failed or missing privileged backup must leave the active release alone.
+    subprocess.run(["sudo", "-n", "/usr/local/sbin/fixtrix-backup"], check=True)
     switch("previous", old)
     try:
         switch("current", stage)

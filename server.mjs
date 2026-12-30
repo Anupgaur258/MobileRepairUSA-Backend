@@ -1,3 +1,4 @@
+import { mediaStore } from "./media.mjs";
 ﻿import http from "node:http";
 import { isIP } from "node:net";
 import { DatabaseSync, backup } from "node:sqlite";
@@ -126,26 +127,10 @@ const amount = (v) => {
   );
   return Number(v);
 };
-const photo = (v) => {
-  check(
-    !v ||
-      (typeof v === "string" &&
-        v.length < 1500000 &&
-        /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(v)),
-    "Choose a smaller JPG, PNG or WebP",
-  );
-  if (v) {
-    const [header, payload] = v.split(",");
-    const data = Buffer.from(payload, "base64");
-    const matches = header.includes("png")
-      ? data.subarray(0, 8).toString("hex") === "89504e470d0a1a0a"
-      : header.includes("jpeg")
-        ? data.subarray(0, 3).toString("hex") === "ffd8ff"
-        : data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP";
-    check(matches && data.toString("base64") === payload, "Invalid image format");
-  }
-  return v || "";
-};
+const media = mediaStore(env.UPLOAD_DIR || (
+  env.NODE_ENV === "production" || origin === "https://fixtrix.net"
+    ? "/var/www/mbbrep/uploads" : resolve(data, "uploads")
+), check);
 const stamp = () => new Date().toISOString();
 const day = (i) => {
   const local = new Date().toLocaleDateString("en-CA", {
@@ -510,13 +495,9 @@ async function snapshot(u) {
     });
   return base;
 }
-async function api(b, req, res) {
-  const peer = req.socket.remoteAddress;
-  const forwarded = req.headers["x-forwarded-for"]?.split(",").at(-1).trim();
-  const ip = env.TRUST_LOCAL_PROXY === "1" && peer === "127.0.0.1" && isIP(forwarded)
-    ? forwarded : peer;
-  const a = b.action,
-    token = req.headers.cookie?.match(/(?:^|; )fx=([^;]+)/)?.[1];
+const sessionToken = req => req.headers.cookie?.match(/(?:^|; *)fx=([^;]+)/)?.[1];
+async function userFor(req) {
+  const token = sessionToken(req);
   let u = sessions.get(token);
   if (u && (u.expires < Date.now() || (await get("user:" + u.email))?.disabled))
     u = null;
@@ -526,6 +507,16 @@ async function api(b, req, res) {
     const last = (await jobList()).find(j => j.guestId === id);
     if (last) u = { guestId: id, email: last.email, staff: false };
   }
+  return u;
+}
+async function api(b, req, res, image) {
+  const peer = req.socket.remoteAddress;
+  const forwarded = req.headers["x-forwarded-for"]?.split(",").at(-1).trim();
+  const ip = env.TRUST_LOCAL_PROXY === "1" && peer === "127.0.0.1" && isIP(forwarded)
+    ? forwarded : peer;
+  const a = b.action, token = sessionToken(req);
+  let u = await userFor(req);
+  if (image) check(u?.staff);
   if (a === "state") return snapshot(u);
   if (a === "riderLogin") {
     const key = "rider:" + ip;
@@ -647,7 +638,7 @@ async function api(b, req, res) {
       title: field(b.title),
       description: field(b.description, 1000),
       amount: amount(b.amount),
-      image: photo(b.image ?? old?.image),
+      image: old?.image || "",
       at: old?.at || stamp(),
     };
     if (a === "item") {
@@ -658,6 +649,8 @@ async function api(b, req, res) {
       );
       Object.assign(x, { qty: +b.qty, type: b.type });
     }
+    check(!b.image || b.image === old?.image, "Use the file uploader");
+    if (image) x.image = await media.store(a === "service" ? "general" : "repairs", x.id, image);
     await save(a, x);
     return {};
   }
@@ -912,7 +905,8 @@ async function api(b, req, res) {
     j.status = "Authorized";
   } else if (staff && a === "report") {
     j.condition = field(b.condition, 1000);
-    j.photo = photo(b.photo || j.photo);
+    check(!b.photo || b.photo === j.photo, "Use the file uploader");
+    if (image) j.photo = await media.store("inspection", j.id, image);
     j.qc = ["Power", "Display", "Function"].filter((v) => b.qc?.includes(v));
     return update(j, "Inspection updated");
   } else if (staff && a === "status") {
@@ -983,7 +977,18 @@ http
         res.end(readFileSync("rider.html"));
         return;
       }
+      if (path.startsWith("/media/") && req.method === "GET") {
+        await media.serve(path, await userFor(req), get, ownsRepair, res);
+        return;
+      }
       if (path === "/api") {
+        if (/^multipart\/form-data;/i.test(req.headers["content-type"] || "")) {
+          res.setHeader("Content-Type", "application/json");
+          check(req.method === "POST" && req.headers.origin === origin && (await userFor(req))?.staff);
+          const { data, image } = await media.receive(req, res);
+          res.end(JSON.stringify(await run(() => api(data, req, res, image))));
+          return;
+        }
         res.setHeader("Content-Type", "application/json");
         check(
           req.method === "POST" &&

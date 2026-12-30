@@ -1,3 +1,4 @@
+import sharp from "sharp";
 import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -8,7 +9,7 @@ const password = randomUUID(),
   admin = "admin@example.test";
 const url = "http://127.0.0.1:4391";
 const testDir = "data/test-" + randomUUID();
-const p = spawn(process.execPath, ["server.mjs"], {
+const launch = () => spawn(process.execPath, ["server.mjs"], {
   env: {
     SystemRoot: process.env.SystemRoot,
     DATA_DIR: testDir,
@@ -21,9 +22,10 @@ const p = spawn(process.execPath, ["server.mjs"], {
   },
   stdio: ["ignore", "pipe", "inherit"],
 });
+let p = launch();
 function client() {
   let cookie = "";
-  return async (action, data = {}, ok = true) => {
+  const call = async (action, data = {}, ok = true) => {
     const r = await fetch(url + "/api", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Forwarded-For":"192.0.2.10", cookie },
@@ -34,6 +36,15 @@ function client() {
     assert.equal(r.ok, ok, action + " " + x.error);
     return x;
   };
+  call.upload = async (payload, bytes, type="image/png", ok=true) => {
+    const form = new FormData();
+    form.append("payload",JSON.stringify(payload));
+    form.append("file",new Blob([bytes],{type}),"test.png");
+    const response = await fetch(url + "/api",{method:"POST",headers:{origin:url,cookie},body:form});
+    assert.equal(response.ok,ok,"upload " + response.status);
+  };
+  call.read = path => fetch(url+path,{headers:{cookie}});
+  return call;
 }
 let browser, panel;
 const panelUrl = "http://127.0.0.1:4392";
@@ -139,8 +150,20 @@ try {
     await a("duration", { id, daysToRepair }, false);
   await a("duration", { id, daysToRepair: 4 });
   await a("report", { id, condition: "Broken glass", photo: "data:image/png;base64,AAAA" }, false);
-  const photo = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
-  await a("report", { id, condition: "Broken glass", photo });
+  const png = await sharp({create:{width:16,height:16,channels:3,background:"red"}}).png().toBuffer();
+  const report = {action:"report",id,condition:"Broken glass"};
+  await other.upload(report,png,"image/png",false);
+  await a.upload(report,png,"image/jpeg",false);
+  await a.upload(report,png.subarray(0,14),"image/png",false);
+  await a.upload(report,Buffer.alloc(5*1024*1024+1),"image/png",false);
+  await a.upload(report,png);
+  const photo = (await a("inspectionPhoto",{id})).photo;
+  assert.match(photo,/^\/media\/inspection\//);
+  assert.equal((await other.read(photo)).status,404);
+  assert.equal((await client().read(photo)).status,404);
+  const bytes = Buffer.from(await (await c.read(photo)).arrayBuffer());
+  assert.equal((await sharp(bytes).metadata()).format,"webp");
+  assert.equal((await a.read(photo)).status,200);
   const dashboard = await a("state");
   assert.equal(dashboard.pending, 0);
   assert.equal(dashboard.jobs[0].photo, undefined);
@@ -253,6 +276,7 @@ try {
   const db = new DatabaseSync(testDir + "/shop.db", {readOnly:true});
   const persisted = db.prepare("SELECT value FROM records WHERE id=?").get(id);
   assert.equal(JSON.parse(persisted.value).invoice.number, invoice.number);
+  assert.equal(JSON.parse(persisted.value).photo,photo);
   db.close();
   console.log("API lifecycle and independent SQLite read passed");
   if (process.argv.includes("--browser")) {
@@ -413,6 +437,15 @@ try {
     page.once("dialog", d=>d.accept());
     await page.getByText("Arrived for pickup",{exact:true}).first().click();
     await rider.getByText("Assignment unavailable").waitFor({timeout:12000});
+    const intake = page.locator('form[data-action="report"][data-id="'+mobile.id+'"]');
+    await intake.locator("../summary").click();
+    await intake.locator("[name=condition]").fill("Glass inspected");
+    await intake.locator("[name=photo]").setInputFiles({name:"glass.png",mimeType:"image/png",buffer:png});
+    await intake.getByText("Save report").click();
+    await intake.locator('[data-action="inspectionPhoto"]').waitFor({state:"attached"});
+    if (!(await intake.isVisible())) await intake.locator("../summary").click();
+    await intake.getByText("View photo").click();
+    await page.waitForFunction(()=>[...document.images].some(img=>img.src.includes("/media/inspection/") && img.naturalWidth>0));
     await page.getByRole("button", { name: "Add Pricing", exact: true }).click();
     await page
       .locator("[name=image]")
@@ -431,8 +464,16 @@ try {
       await page.evaluate(() => document.documentElement.scrollWidth <= 390),
     );
     assert.ok(
-      (await c("state")).services[0].image.startsWith("data:image/jpeg"),
+      (await c("state")).services[0].image.startsWith("/media/general/"),
     );
+    await page.waitForFunction(()=>[...document.images].some(img=>img.src.includes("/media/general/") && img.naturalWidth>0));
+    for (const width of [1440,820,390]) {
+      await page.setViewportSize({width,height:900});
+      await page.getByText("Customers",{exact:true}).first().click();
+      await page.getByText(/c@example.test/).first().waitFor();
+      await page.getByText("Guest blank",{exact:true}).first().waitFor();
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    }
     await page.getByText("Reports", { exact: true }).first().click();
     await page.getByText(/All-time totals/).waitFor();
     await page.getByText("Settings", { exact: true }).click();
@@ -450,6 +491,15 @@ try {
     assert.deepEqual(errors, []);
     console.log("Mobile browser passed");
   }
+  const stopped = once(p,"exit");
+  p.kill();
+  await stopped;
+  p = launch();
+  await once(p.stdout,"data");
+  await c("login",{email:"c@example.test",password});
+  assert.deepEqual(Buffer.from(await (await c.read(photo)).arrayBuffer()),bytes);
+  assert.equal((await client().read(photo)).status,404);
+  console.log("Private image upload, access and restart persistence passed");
 } finally {
   await browser?.close();
   panel?.kill();

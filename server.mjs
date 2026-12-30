@@ -914,6 +914,9 @@ async function api(b, req, res) {
   return update(j, j.status + (j.status === "Quoted" ? " $" + j.quote : ""));
 }
 
+// The VPS uses lowercase directories. Support the original release layout too.
+const frontendRoot = existsSync("../frontend/dist") ? "../frontend/dist" : "../Frontend/dist";
+const adminPage = existsSync("../admin/index.html") ? "../admin/index.html" : "../Admin/index.html";
 http
   .createServer(async (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -961,16 +964,16 @@ http
         return;
       }
       const file = isAdmin
-        ? "../Admin/index.html"
+        ? adminPage
         : path === "/"
-          ? "../Frontend/dist/index.html"
+          ? frontendRoot + "/index.html"
           : /^\/[a-z-]+(?:\/[a-z-]+)?\/?$/.test(path)
-            ? "../Frontend/dist" + path.replace(/\/$/, "") + "/index.html"
-            : "../Frontend/dist" + path;
+            ? frontendRoot + path.replace(/\/$/, "") + "/index.html"
+            : frontendRoot + path;
       check(
         isAdmin ||
           resolve(file).startsWith(
-            resolve("../Frontend/dist") +
+            resolve(frontendRoot) +
               (process.platform === "win32" ? "\\" : "/"),
           ),
       );

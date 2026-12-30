@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -6,13 +7,15 @@ import { chromium } from "playwright-core";
 const password = randomUUID(),
   admin = "admin@example.test";
 const url = "http://127.0.0.1:4391";
+const testDir = "data/test-" + randomUUID();
 const p = spawn(process.execPath, ["server.mjs"], {
   env: {
     SystemRoot: process.env.SystemRoot,
-    DATA_DIR: "data/test-" + randomUUID(),
+    DATA_DIR: testDir,
     PORT: "4391",
     PUBLIC_URL: url,
     TEST_MODE: "yes",
+    TRUST_LOCAL_PROXY: "1",
     ADMIN_EMAIL: admin,
     ADMIN_PASSWORD: password,
   },
@@ -23,7 +26,7 @@ function client() {
   return async (action, data = {}, ok = true) => {
     const r = await fetch(url + "/api", {
       method: "POST",
-      headers: { "Content-Type": "application/json", cookie },
+      headers: { "Content-Type": "application/json", "X-Forwarded-For":"192.0.2.10", cookie },
       body: JSON.stringify({ action, ...data }),
     });
     cookie = r.headers.get("set-cookie")?.split(";")[0] || cookie;
@@ -56,6 +59,7 @@ try {
     days: ["1", "2", "3", "4", "5", "6"],
     closures: slots[0].slice(0, 10),
     address: "Tacoma WA",
+    email: "shop@example.test", phone: "2535550100",
   };
   await c("settings", config, false);
   await a("settings", { ...config, instagram: "invalid" }, false);
@@ -76,6 +80,8 @@ try {
   };
   await c("book", { ...details, expectedAmount: 9999 }, false);
   await c("book", { ...details, address: "" }, false);
+  await client()("book", details, false);
+  await c("book", {...details, storage:""}, false);
   const { id } = await c("book", details);
   await other("book", details, false);
   assert.equal((await other("state")).jobs.length, 0);
@@ -132,7 +138,8 @@ try {
   for (const daysToRepair of [0, 16, 1.5])
     await a("duration", { id, daysToRepair }, false);
   await a("duration", { id, daysToRepair: 4 });
-  const photo = "data:image/png;base64,AAAA";
+  await a("report", { id, condition: "Broken glass", photo: "data:image/png;base64,AAAA" }, false);
+  const photo = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
   await a("report", { id, condition: "Broken glass", photo });
   const dashboard = await a("state");
   assert.equal(dashboard.pending, 0);
@@ -160,7 +167,10 @@ try {
   await c("review", { id, text: "Good service" });
   await a("publish", { id });
   const state = await c("state");
-  assert.ok(state.jobs[0].warranty);
+  const today = new Date().toLocaleDateString("en-CA", {timeZone:"America/Los_Angeles"});
+  const term = (Date.parse(state.jobs[0].warranty) - Date.parse(today)) / 86400000;
+  assert.ok([365,366].includes(term));
+  assert.equal(state.jobs[0].invoice.warranty, state.jobs[0].warranty);
   assert.ok(state.jobs[0].deliveredAt);
   const invoice = state.jobs[0].invoice;
   assert.equal(invoice.number, "INV-" + id);
@@ -184,14 +194,74 @@ try {
     qty: 2,
     type: "Stock",
   });
-  console.log("API lifecycle passed");
+  for (const optional of [{}, {description:null}, {description:""}, {description:"   "}]) {
+    const guest = client();
+    const result = await guest("book", {...details, ...optional, email:"c@example.test",service:"other-repair",slot:(await guest("state")).slots[0]});
+    const job = (await guest("state")).jobs[0];
+    assert.equal(job.id,result.id);
+    assert.equal(job.description,"");
+    assert.ok(!(await c("state")).jobs.some(row=>row.id===result.id));
+    await c("cancel", {id:result.id}, false);
+    await guest("cancel",{id:result.id});
+  }
+  const item = (await a("state")).items[0];
+  assert.equal(item.qty, 2);
+  await a("item", {...item, qty: 3});
+  assert.equal((await a("state")).items[0].qty, 3);
+  await a("item", {id:item.id, delete:true});
+  assert.equal((await a("state")).items.length, 0);
+  const person = {email:"other@example.test", password};
+  await a("customer", {email:person.email});
+  assert.ok(!(await other("state")).email);
+  await other("login", person, false);
+  await a("customer", {email:person.email});
+  await other("login", person);
+  const drop = await other("book", {...details, method:"Drop-off"});
+  await a("status", {id:drop.id, status:"Confirmed"});
+  await a("receive", {id:drop.id});
+  assert.equal((await other("state")).jobs[0].status,"Received");
+  const dropId = {id:drop.id};
+  await a("duration", {...dropId,daysToRepair:1});
+  await a("report", {...dropId,condition:"Intake"});
+  await a("status", {...dropId,status:"Quoted",quote:80});
+  await other("approve", {...dropId,quote:80});
+  await a("status", {...dropId,status:"Repairing"});
+  await a("report", {...dropId,condition:"Repaired",qc:["Power","Display","Function"]});
+  await a("status", {...dropId,status:"Ready"});
+  await a("status", {...dropId,status:"Completed",cash:true});
+  assert.equal((await other("state")).jobs[0].invoice.paidCents,8000);
+  await a("service", {title:"Test service",description:"Test",amount:40});
+  const added = (await c("state")).services.find(s => s.title==="Test service");
+  await a("service", {...added,amount:50});
+  assert.equal((await c("state")).services.find(s => s.id===added.id).amount,50);
+  await a("service", {id:added.id,delete:true});
+  assert.ok(!(await c("state")).services.some(s => s.id===added.id));
+  await other("logout");
+  assert.ok(!(await other("state")).email);
+  for (const [origin,body] of [["https://example.invalid",'{"action":"state"}'],[url,"{"]]) {
+    const r = await fetch(url+"/api",{method:"POST", headers:{origin,"content-type":"application/json"},body});
+    assert.equal(r.status,400);
+  }
+  await a("logout");
+  assert.ok(!(await a("state")).staff);
+  await a("login", {email:admin,password});
+  const rateClient = client();
+  for (let i=0; i<12; i++) {
+    const rejected = await rateClient("book", {email:"limit@example.test"}, false);
+    if (i===11) assert.match(rejected.error,/Too many requests/);
+  }
+  const db = new DatabaseSync(testDir + "/shop.db", {readOnly:true});
+  const persisted = db.prepare("SELECT value FROM records WHERE id=?").get(id);
+  assert.equal(JSON.parse(persisted.value).invoice.number, invoice.number);
+  db.close();
+  console.log("API lifecycle and independent SQLite read passed");
   if (process.argv.includes("--browser")) {
     panel = spawn(process.execPath, ["server.mjs"], {
-      cwd:"../Admin", env:{SystemRoot:process.env.SystemRoot,ADMIN_PORT:"4392",BACKEND_URL:url},
+      cwd:process.env.TEST_ADMIN_DIR || "../Admin", env:{SystemRoot:process.env.SystemRoot,ADMIN_PORT:"4392",BACKEND_URL:url},
       stdio:["ignore","pipe","inherit"]
     });
     await once(panel.stdout,"data");
-    browser = await chromium.launch({ channel: "msedge", headless: true });
+    browser = await chromium.launch({ channel: process.env.TEST_BROWSER || "msedge", headless: true });
     const page = await browser.newPage({
       viewport: { width: 390, height: 844 },
     });
@@ -203,6 +273,54 @@ try {
     page.setDefaultTimeout(6000);
     await page.goto(url);
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator(".hero h1").waitFor();
+    for (const width of [1440,820,390]) {
+      await page.setViewportSize({width,height:900});
+      await page.goto(url);
+      assert.equal(await page.locator('a[href*="admin" i]').count(),0);
+      if (width < 1025) {
+        await page.click("#menu");
+        await page.click('#directory a[href="#services"]');
+      } else await page.click('#nav a[href="#services"]');
+      await page.waitForSelector(".repair-card");
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    }
+    for (const route of ["about","pricing","pickup","faq","blog","privacy","terms","refund","warranty"]) {
+      await page.goto(url + "/" + route);
+      await page.locator("h1").first().waitFor();
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), route);
+    }
+    await page.goto(url + "/services");
+    assert.equal(await page.locator(".repair-card").count(), 4);
+    await page.goto(url + "/contact");
+    await page.locator('a[href="mailto:shop@example.test"]').waitFor();
+    await page.locator('a[href="tel:2535550100"]').waitFor();
+    await page.goto(url + "/policies");
+    await page.locator("h1").waitFor();
+    await page.goto(url + "/admin");
+    await page.waitForSelector("[name=password]");
+    const guestPage = await browser.newPage({viewport:{width:390,height:844}});
+    guestPage.setDefaultTimeout(7000);
+    await guestPage.goto(url + "/booking");
+    for (const v of ["iPhone","iPhone 18 Pro Max","512 GB","other-repair"]) {
+      await guestPage.click('[data-v="'+v+'"]');
+      if(v==="other-repair") assert.equal(await guestPage.locator("[name=otherIssue]").evaluate(el=>el.required),false);
+      await guestPage.click("#next");
+    }
+    await guestPage.click("[data-k=day]");
+    await guestPage.click("[data-k=time]");
+    await guestPage.click("#next");
+    for (const v of ["Drop-off","Guest"]) await guestPage.click('[data-v="'+v+'"]');
+    for(const [key,val] of Object.entries({name:"Guest blank",email:"guest@example.test",address:"Tacoma WA",phone:"2535550100"}))
+      await guestPage.fill("[name="+key+"]",val);
+    assert.equal(await guestPage.locator("[name=password]").count(),0);
+    await guestPage.click("#next");
+    await guestPage.check("[name=authorized]");
+    await guestPage.click("#next");
+    await guestPage.click(".success a");
+    await guestPage.waitForSelector("#tracking article");
+    assert.equal(await guestPage.locator('a[href*="admin" i]').count(),0);
+    await guestPage.close();
     await page.goto(url + "/booking");
     await page.waitForSelector("#repair-form");
     const choice = async (v) => page.click('[data-v="' + v + '"]');
@@ -246,7 +364,7 @@ try {
     const mobile = (await c("state")).jobs.find(
       (j) => j.name === "Mobile user",
     );
-    assert.equal(mobile.issue,"Other: Phone keeps restarting");
+    assert.equal(mobile.description,"Phone keeps restarting");
     assert.equal(mobile.estimate,null);
     assert.equal(mobile.storage, "512 GB");
     assert.equal(mobile.model, "iPhone 18 Pro Max");
@@ -261,7 +379,10 @@ try {
     assert.equal(await page.locator("[name=code]").count(), 0);
     await page.click("form button");
     await page.waitForSelector("#search");
+    await page.fill("#search","Guest blank");
+    await page.getByText(/No description provided/).first().waitFor();
     await page.fill("#search", "Mobile user");
+    await page.getByText(/Phone keeps restarting/).first().waitFor();
     await page.selectOption("#filter", "Requested");
     assert.equal(await page.locator("article:visible").count(), 1);
     assert.ok(
@@ -312,6 +433,8 @@ try {
     assert.ok(
       (await c("state")).services[0].image.startsWith("data:image/jpeg"),
     );
+    await page.getByText("Reports", { exact: true }).first().click();
+    await page.getByText(/All-time totals/).waitFor();
     await page.getByText("Settings", { exact: true }).click();
     await page.fill("[name=address]", "Sample studio, Tacoma");
     await page.click("form[data-action=settings] button");
@@ -320,6 +443,8 @@ try {
         document.querySelector("[name=address]")?.defaultValue ===
         "Sample studio, Tacoma",
     );
+    await page.getByRole("button",{name:"Sign out",exact:true}).click();
+    await page.waitForSelector("[name=password]");
     await page.goto(url + "/contact");
     await page.waitForSelector("text=Sample studio, Tacoma");
     assert.deepEqual(errors, []);

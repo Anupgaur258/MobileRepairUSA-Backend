@@ -1,0 +1,126 @@
+name: FIXTRIX Backend CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Build and promote the three verified main revisions
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.24.0'
+      - run: npm ci
+      - run: npm audit --audit-level=high
+      - run: python3 -m py_compile receive.py
+      - run: node --check server.mjs
+      - run: npm test
+
+  integration:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Resolve tested main revisions
+        id: refs
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          for pair in frontend:MobileRepairUSA backend:MobileRepairUSA-Backend admin:MobileRepairUSA-Admin; do
+            app=${pair%:*}
+            repo="Anupgaur258/${pair#*:}"
+            sha=$(gh api "repos/$repo/commits/main" --jq .sha)
+            [[ $sha =~ ^[a-f0-9]{40}$ ]]
+            if [[ $app == backend ]]; then test "$sha" = "$GITHUB_SHA"; fi
+            result=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$sha&per_page=1" --jq '.workflow_runs[0].conclusion')
+            test "$result" = success
+            echo "$app=$sha" >> "$GITHUB_OUTPUT"
+            echo "$app $sha" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/checkout@v4
+        with:
+          repository: Anupgaur258/MobileRepairUSA
+          path: frontend
+          ref: ${{ steps.refs.outputs.frontend }}
+          token: ${{ secrets.RELEASE_READ_TOKEN }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Anupgaur258/MobileRepairUSA-Admin
+          path: admin
+          ref: ${{ steps.refs.outputs.admin }}
+          token: ${{ secrets.RELEASE_READ_TOKEN }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Anupgaur258/MobileRepairUSA-Backend
+          path: backend
+          ref: ${{ steps.refs.outputs.backend }}
+          token: ${{ secrets.RELEASE_READ_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.24.0'
+      - name: Test the combined Linux release
+        run: |
+          set -euo pipefail
+          (cd frontend && npm ci && npm run lint && npm run build:live && npm test)
+          (cd admin && npm ci && npm run build && npm test)
+          cd backend
+          npm ci
+          node node_modules/playwright-core/cli.js install --with-deps chromium
+          TEST_BROWSER=chromium TEST_ADMIN_DIR=../admin node test.mjs --browser
+          cd ..
+          tar -czf release.tgz frontend/dist admin/index.html backend/server.mjs backend/rider.html backend/package.json backend/package-lock.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release
+          path: release.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  promote:
+    needs: integration
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency: fixtrix-production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+      - name: Promote with pinned SSH host and verify public release
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          USERNAME: ${{ secrets.VPS_USER }}
+          PORT: ${{ secrets.VPS_PORT }}
+          KEY: ${{ secrets.VPS_DEPLOY_KEY }}
+          HOST_KEYS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [[ $USERNAME =~ ^[a-z][a-z0-9_-]*$ && $USERNAME != root && $HOST =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && $PORT =~ ^[0-9]+$ ]]
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$HOST_KEYS" > "$RUNNER_TEMP/hosts"
+          digest=$(sha256sum release.tgz | cut -d' ' -f1)
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/hosts" -o IdentitiesOnly=yes -i "$RUNNER_TEMP/key" -p "$PORT" "$USERNAME@$HOST" "promote $digest" < release.tgz
+          curl -fsS --max-time 15 https://fixtrix.net/admin -o admin.html
+          grep -q 'Admin Login' admin.html
+          curl -fsS --max-time 15 https://fixtrix.net/booking -o booking.html
+          grep -q 'Repair description (optional)' booking.html
+          if grep -q '#admin' booking.html; then exit 1; fi

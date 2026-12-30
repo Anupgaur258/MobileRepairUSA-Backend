@@ -1,6 +1,8 @@
 ﻿import http from "node:http";
+import { isIP } from "node:net";
 import { DatabaseSync, backup } from "node:sqlite";
 import {
+  createHash,
   randomUUID,
   randomBytes,
   scryptSync,
@@ -29,8 +31,8 @@ const channels = {
 // SQLite has a single writer. Keep only polling and scheduling fields in memory.
 const summaries = new Map();
 function indexJob(j) {
-  const { id, email, status, slot, checkout, reminded, published, review } = j;
-  summaries.set(id, { id, email, status, slot, checkout, reminded, published, review, events: j.history.length });
+  const { id, email, guestId, status, slot, checkout, reminded, published, review } = j;
+  summaries.set(id, { id, email, guestId, status, slot, checkout, reminded, published, review, events: j.history.length });
 }
 function jobList() {
   return db ? Array.from(summaries.values()).reverse() : all("job");
@@ -132,6 +134,16 @@ const photo = (v) => {
         /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(v)),
     "Choose a smaller JPG, PNG or WebP",
   );
+  if (v) {
+    const [header, payload] = v.split(",");
+    const data = Buffer.from(payload, "base64");
+    const matches = header.includes("png")
+      ? data.subarray(0, 8).toString("hex") === "89504e470d0a1a0a"
+      : header.includes("jpeg")
+        ? data.subarray(0, 3).toString("hex") === "ffd8ff"
+        : data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP";
+    check(matches && data.toString("base64") === payload, "Invalid image format");
+  }
   return v || "";
 };
 const stamp = () => new Date().toISOString();
@@ -277,7 +289,10 @@ async function auth(b, ip) {
     check(
       b.action === "login" &&
         env.ADMIN_PASSWORD &&
-        pw === env.ADMIN_PASSWORD,
+        timingSafeEqual(
+          createHash("sha256").update(pw).digest(),
+          createHash("sha256").update(env.ADMIN_PASSWORD).digest(),
+        ),
       "Check admin settings or credentials",
     );
   } else if (b.action === "register") {
@@ -448,6 +463,10 @@ setInterval(
   () => run(tick).catch(() => console.error("Background update failed")),
   60000,
 );
+function ownsRepair(u, j) {
+  return u.staff || (j.guestId ? j.guestId === u.guestId : !u.guestId && j.email === u.email);
+}
+const guestId = token => createHash("sha256").update(token).digest("hex");
 async function snapshot(u) {
   const jobs = await jobList();
   const base = {
@@ -462,8 +481,9 @@ async function snapshot(u) {
   Object.assign(base, {
     email: u.email,
     staff: u.staff,
+    guest: !!u.guestId,
     jobs: jobs
-      .filter((j) => u.staff || j.email === u.email)
+      .filter((j) => ownsRepair(u, j))
       .map((row) => {
         const j = db ? get(row.id) : row;
         if (u.staff && j.photo) {
@@ -491,14 +511,24 @@ async function snapshot(u) {
   return base;
 }
 async function api(b, req, res) {
+  const peer = req.socket.remoteAddress;
+  const forwarded = req.headers["x-forwarded-for"]?.split(",").at(-1).trim();
+  const ip = env.TRUST_LOCAL_PROXY === "1" && peer === "127.0.0.1" && isIP(forwarded)
+    ? forwarded : peer;
   const a = b.action,
     token = req.headers.cookie?.match(/(?:^|; )fx=([^;]+)/)?.[1];
   let u = sessions.get(token);
   if (u && (u.expires < Date.now() || (await get("user:" + u.email))?.disabled))
     u = null;
+  const guest = token?.match(/^guest-(\d{13})-[a-f0-9]{64}$/);
+  if (guest && Number(guest[1]) > Date.now()) {
+    const id = guestId(token);
+    const last = (await jobList()).find(j => j.guestId === id);
+    if (last) u = { guestId: id, email: last.email, staff: false };
+  }
   if (a === "state") return snapshot(u);
   if (a === "riderLogin") {
-    const key = "rider:" + req.socket.remoteAddress;
+    const key = "rider:" + ip;
     const count = attempts.get(key) || 0;
     check(count < 25, "Try again in a few minutes");
     for (const id of trips.keys()) {
@@ -512,10 +542,11 @@ async function api(b, req, res) {
     return riderApi(b);
   if (a === "logout") {
     sessions.delete(token);
+    res.setHeader("Set-Cookie", "fx=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
     return {};
   }
   if (["login", "register"].includes(a)) {
-    const key = await auth(b, req.socket.remoteAddress);
+    const key = await auth(b, ip);
     res.setHeader(
       "Set-Cookie",
       "fx=" +
@@ -525,10 +556,17 @@ async function api(b, req, res) {
     );
     return {};
   }
+  let newGuest;
+  if (a === "book" && (!u || u.guestId)) {
+    const email = field(b.email || u?.email).toLowerCase();
+    check(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), "Enter a valid email");
+    if (!u) newGuest = "guest-" + (Date.now() + 2592000000) + "-" + randomBytes(32).toString("hex");
+    u = { email, staff: false, guestId: u?.guestId || guestId(newGuest) };
+  }
   check(u, "Please sign in again");
   const staff = u.staff;
   if (a === "follow") {
-    const jobs = (await jobList()).filter((j) => staff || j.email === u.email);
+    const jobs = (await jobList()).filter((j) => ownsRepair(u, j));
     return jobs.map((j) => ({
       id: j.id,
       status: j.status,
@@ -624,13 +662,19 @@ async function api(b, req, res) {
     return {};
   }
   if (a === "book") {
+    const key = "booking:" + ip;
+    const count = attempts.get(key) || 0;
+    check(count < 12, "Too many requests. Try again in a few minutes.");
+    attempts.set(key, count + 1);
+    const description = b.description ?? b.otherIssue ?? "";
+    check(typeof description === "string" && description.length <= 500, "Use up to 500 characters");
     const service =
       b.service === "other-repair"
-        ? { title: "Other: " + field(b.otherIssue, 500), amount: null }
+        ? { title: "Other", amount: null }
         : (await all("service")).find((s) => s.id === b.service);
     check(
-      service && b.authorized && !staff,
-      "Choose a service and authorize inspection with a customer account",
+      service && b.authorized === true && !staff,
+      "Choose a service and authorize inspection",
     );
     check(
       b.expectedAmount === undefined || b.expectedAmount === service.amount,
@@ -649,6 +693,8 @@ async function api(b, req, res) {
       device: field(b.device),
       model: field(b.model),
       storage: field(b.storage),
+      ...(u.guestId ? { guestId: u.guestId } : {}),
+      description: description.trim(),
       issue: service.title,
       estimate: service.amount,
       method: b.method,
@@ -664,15 +710,20 @@ async function api(b, req, res) {
       messages: [],
       qc: [],
     };
+    check(/^\+?[0-9(). -]{7,30}$/.test(j.phone) && /^\d{7,15}$/.test(j.phone.replace(/\D/g, "")), "Check phone number");
     if (j.sms || j.whatsapp)
       check(
         /^\+\d{9,15}$/.test(j.phone),
         "Use international phone format e.g. +12535550100",
       );
-    return update(j, "Booking requested");
+    const result = await update(j, "Booking requested");
+    if (newGuest) res.setHeader("Set-Cookie", "fx=" + newGuest +
+      "; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000" +
+      (origin.startsWith("https:") ? "; Secure" : ""));
+    return result;
   }
   const j = typeof b.id === "string" && b.id.startsWith("FX-") ? await get(b.id) : null;
-  check(j && (staff || u.email === j.email) && !locks.has(j.id), "Repair unavailable. Retry shortly.");
+  check(j && ownsRepair(u, j) && !locks.has(j.id), "Repair unavailable. Retry shortly.");
   if (staff && a === "inspectionPhoto") return { photo: j.photo };
   const early = ["Requested", "Confirmed"].includes(j.status);
   if (staff && a === "dispatch") {
@@ -891,9 +942,11 @@ async function api(b, req, res) {
           at: stamp(),
           cents: due(j),
         });
-      j.warranty = new Date(Date.now() + 90 * 86400000)
-        .toISOString()
-        .slice(0, 10);
+      const anniversary = new Date(day(0));
+      const month = anniversary.getUTCMonth();
+      anniversary.setUTCFullYear(anniversary.getUTCFullYear() + 1);
+      if (anniversary.getUTCMonth() !== month) anniversary.setUTCDate(0);
+      j.warranty = anniversary.toISOString().slice(0, 10);
       const issuedAt = stamp();
       if (j.status === "Arrived for delivery") j.deliveredAt = issuedAt;
       j.invoice = {
@@ -934,7 +987,7 @@ http
         res.setHeader("Content-Type", "application/json");
         check(
           req.method === "POST" &&
-            req.headers["content-type"] === "application/json" &&
+            req.headers["content-type"]?.split(";")[0].trim().toLowerCase() === "application/json" &&
             (!req.headers.origin || req.headers.origin === origin),
           "Use " + origin,
         );
@@ -942,7 +995,7 @@ http
           size = 0;
         req.setEncoding("utf8");
         for await (const c of req) {
-          size += c.length;
+          size += Buffer.byteLength(c);
           check(size < 1600000, "Upload too large");
           body += c;
         }
@@ -953,8 +1006,8 @@ http
       }
       const isAdmin = path === "/admin" || path === "/admin/";
       if (
-        ["/tracking", "/tracking/", "/portal", "/account", "/track"].includes(
-          path,
+        ["/tracking", "/portal", "/account", "/track"].includes(
+          path.replace(/\/$/, ""),
         )
       ) {
         res.writeHead(302, {

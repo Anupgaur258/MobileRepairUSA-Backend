@@ -152,12 +152,15 @@ jobs:
           HOST_KEYS: ${{ secrets.VPS_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          [[ $USERNAME =~ ^[a-z][a-z0-9_-]*$ && $USERNAME != root && $HOST =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && $PORT =~ ^[0-9]+$ ]]
+          [[ $USERNAME =~ ^[a-z][a-z0-9_-]*$ && $USERNAME == fixtrix-deploy && $HOST =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && $PORT =~ ^[0-9]+$ ]]
           umask 077
           printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
           printf '%s\n' "$HOST_KEYS" > "$RUNNER_TEMP/hosts"
           digest=$(sha256sum release.tgz | cut -d' ' -f1)
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/hosts" -o IdentitiesOnly=yes -i "$RUNNER_TEMP/key" -p "$PORT" "$USERNAME@$HOST" "promote $digest" < release.tgz
+          test "$(ssh-keygen -y -f "$RUNNER_TEMP/key" | ssh-keygen -lf - | awk '{print $2}')" = 'SHA256:AR6X2kt6PIWm6Fd+BmbZD3uRtn54TDfvixD3LaZ1X5U'
+          remote=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/hosts" -o IdentitiesOnly=yes -i "$RUNNER_TEMP/key" -p "$PORT" "$USERNAME@$HOST")
+          "${remote[@]}" verify
+          "${remote[@]}" "promote $digest" < release.tgz
           curl -fsS --max-time 15 https://fixtrix.net/admin -o admin.html
           grep -q 'Admin Login' admin.html
           curl -fsS --max-time 15 https://fixtrix.net/booking -o booking.html

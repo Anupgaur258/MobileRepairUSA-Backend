@@ -43,8 +43,20 @@ with tempfile.TemporaryDirectory() as workspace:
             archive.add(old / "backend/server.mjs", name)
     digest = hashlib.sha256(package.getvalue()).hexdigest()
     with patch.object(receive, "ROOT", root), patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "promote " + digest}), \
-         patch("os.getuid", return_value=1001), patch("sys.stdin") as stdin, patch("subprocess.run") as run, \
+         patch("pwd.getpwuid") as account, patch.object(receive, "readiness", return_value=[]), \
+         patch("sys.argv", ["receive.py", "actions"]), patch("os.getuid", return_value=1001), patch("sys.stdin") as stdin, patch("subprocess.run") as run, \
          patch("time.sleep"), patch.object(receive, "healthy", side_effect=ValueError("simulated failure")):
+        account.return_value.pw_name = "fixtrix-deploy"
+        with patch("sys.argv", ["receive.py", "verify-only"]):
+            try:
+                receive.main()
+            except SystemExit as exc:
+                assert "Verification only" in str(exc)
+            else:
+                raise AssertionError("Operator key must never promote")
+            with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "verify"}):
+                receive.main()
+        run.assert_not_called()
         stdin.buffer = io.BytesIO(package.getvalue())
         try:
             receive.main()

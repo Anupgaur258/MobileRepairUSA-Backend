@@ -446,7 +446,7 @@ try {
     if (!(await intake.isVisible())) await intake.locator("../summary").click();
     await intake.getByText("View photo").click();
     await page.waitForFunction(()=>[...document.images].some(img=>img.src.includes("/media/inspection/") && img.naturalWidth>0));
-    await page.getByRole("button", { name: "Add Pricing", exact: true }).click();
+    await page.getByRole("button", { name: "Services", exact: true }).click();
     await page
       .locator("[name=image]")
       .first()
@@ -474,6 +474,13 @@ try {
       await page.getByText("Guest blank",{exact:true}).first().waitFor();
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     }
+    const history = page.locator("article").filter({hasText:"c@example.test"}).first();
+    await history.locator("summary").click();
+    await history.locator('[data-action="history"]').first().click();
+    assert.equal(await page.locator("article:visible").count(),1);
+    assert.match(await page.inputValue("#search"),/^FX-/);
+    await page.getByRole("button",{name:"Inventory",exact:true}).click();
+    await page.waitForSelector('form[data-action="item"]');
     await page.getByText("Reports", { exact: true }).first().click();
     await page.getByText(/All-time totals/).waitFor();
     await page.getByText("Settings", { exact: true }).click();

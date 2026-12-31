@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory() as workspace:
         for name in receive.FILES | {"frontend/dist/index.html", "frontend/dist/customer.html"}:
             archive.add(old / "backend/server.mjs", name)
     digest = hashlib.sha256(package.getvalue()).hexdigest()
-    with patch.object(receive, "ROOT", root), patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "promote " + digest}), \
+    with patch.object(receive, "ROOT", root), patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "promote " + digest + " release" + ("-" + "a"*40)*3}), \
          patch("pwd.getpwuid") as account, patch.object(receive, "readiness", return_value=[]), \
          patch("sys.argv", ["receive.py", "actions"]), patch("os.getuid", return_value=1001), patch("sys.stdin") as stdin, patch("subprocess.run") as run, \
          patch("time.sleep"), patch.object(receive, "healthy", side_effect=ValueError("simulated failure")):
@@ -57,6 +57,10 @@ with tempfile.TemporaryDirectory() as workspace:
             with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "verify"}):
                 receive.main()
         run.assert_not_called()
+        from unittest.mock import MagicMock
+        responder = MagicMock()
+        responder.return_value.__enter__.return_value.read.return_value = b"Admin Login"
+        receive.urlopen = responder
         stdin.buffer = io.BytesIO(package.getvalue())
         try:
             receive.main()

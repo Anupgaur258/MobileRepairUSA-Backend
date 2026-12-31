@@ -16,9 +16,6 @@ on:
 permissions:
   contents: read
   actions: read
-concurrency:
-  group: fixtrix-release-${{ github.event_name == 'workflow_dispatch' && 'manual' || 'auto' }}
-  cancel-in-progress: false
 jobs:
   revisions:
     if: >-
@@ -72,6 +69,9 @@ jobs:
           echo "build=true" >> "$GITHUB_OUTPUT"
 
   integration:
+    concurrency:
+      group: build-${{ needs.revisions.outputs.key }}
+      cancel-in-progress: false
     needs: revisions
     if: always() && !cancelled() && needs.revisions.result == 'success' && needs.revisions.outputs.build == 'true'
     runs-on: ubuntu-24.04
@@ -102,6 +102,8 @@ jobs:
         with:
           node-version: '22.24.0'
       - name: Test the combined Linux release
+        env:
+          TARGET: ${{ needs.revisions.outputs.key }}
         run: |
           set -euo pipefail
           (cd frontend && npm ci && npm run lint && npm run build:live && npm test)
@@ -111,7 +113,20 @@ jobs:
           node node_modules/playwright-core/cli.js install --with-deps chromium
           TEST_BROWSER=chromium TEST_ADMIN_DIR=../admin node test.mjs --browser
           cd ..
+          [[ $TARGET =~ ^release(-[0-9a-f]{40}){3}$ ]]
+          sed -i "/^const releaseId = /s/development/$TARGET/" backend/server.mjs
           tar -czf release.tgz frontend/dist admin/index.html backend/server.mjs backend/media.mjs backend/rider.html backend/package.json backend/package-lock.json
+          mkdir "$RUNNER_TEMP/bundle"
+          tar -xzf release.tgz -C "$RUNNER_TEMP/bundle"
+          cd "$RUNNER_TEMP/bundle/backend"
+          npm ci --omit=dev --ignore-scripts --no-fund --no-audit
+          TEST_MODE=yes DATA_DIR="$RUNNER_TEMP/db" PORT=4396 PUBLIC_URL=http://127.0.0.1:4396 node server.mjs &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl --retry 6 --retry-connrefused -fsS http://127.0.0.1:4396/healthz | jq -e --arg id "$TARGET" '.ok and .release==$id'
+          for route in / /admin /booking /customer.html /rider; do
+            curl -fsS "http://127.0.0.1:4396$route" -o /dev/null
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ github.event_name == 'workflow_dispatch' && !inputs.deploy && 'dry-run' || needs.revisions.outputs.key }}
@@ -145,6 +160,7 @@ jobs:
           test "$key" = "$TARGET"
       - name: Promote with pinned SSH host and verify public release
         env:
+          TARGET: ${{ needs.revisions.outputs.key }}
           HOST: ${{ secrets.VPS_HOST }}
           USERNAME: ${{ secrets.VPS_USER }}
           PORT: ${{ secrets.VPS_PORT }}
@@ -160,7 +176,8 @@ jobs:
           test "$(ssh-keygen -y -f "$RUNNER_TEMP/key" | ssh-keygen -lf - | awk '{print $2}')" = 'SHA256:AR6X2kt6PIWm6Fd+BmbZD3uRtn54TDfvixD3LaZ1X5U'
           remote=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/hosts" -o IdentitiesOnly=yes -i "$RUNNER_TEMP/key" -p "$PORT" "$USERNAME@$HOST")
           "${remote[@]}" verify
-          "${remote[@]}" "promote $digest" < release.tgz
+          "${remote[@]}" "promote $digest $TARGET" < release.tgz
+          curl -fsS --max-time 15 https://fixtrix.net/healthz | jq -e --arg id "$TARGET" '.ok and .release==$id'
           curl -fsS --max-time 15 https://fixtrix.net/admin -o admin.html
           grep -q 'Admin Login' admin.html
           curl -fsS --max-time 15 https://fixtrix.net/booking -o booking.html

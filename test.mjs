@@ -55,6 +55,9 @@ try {
       throw Error("Server failed");
     }),
   ]);
+  const health = await (await fetch(url+"/healthz")).json();
+  assert.equal(health.ok,true);
+  assert.equal(health.release,"development");
   const c = client(),
     a = client(),
     other = client();
@@ -298,6 +301,8 @@ try {
     await page.goto(url);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator(".hero h1").waitFor();
+    await page.getByText("Good service",{exact:true}).waitFor();
+    assert.equal(await page.getByText("Testimonials (sample)").count(),0);
     for (const width of [1440,820,390]) {
       await page.setViewportSize({width,height:900});
       await page.goto(url);

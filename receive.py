@@ -51,10 +51,13 @@ def restart():
     subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "restart", "fixtrix-backend"], check=True)
 
 
-def healthy():
+def healthy(expected):
     subprocess.run(["systemctl", "is-active", "--quiet", "fixtrix-backend"], check=True)
     for base in ("http://127.0.0.1:4100", "https://fixtrix.net"):
-        for route, marker in [("/admin", b"Admin Login"), ("/booking", b"Repair description (optional)"),
+        with urlopen(base + "/healthz", timeout=8) as response:
+            if json.load(response) != {"ok": True, "release": expected}:
+                raise ValueError("Unexpected running revision")
+        for route, marker in [("/", b"FIXTRIX"), ("/admin", b"Admin Login"), ("/booking", b"Repair description (optional)"),
                               ("/rider", b"<html")]:
             with urlopen(base + route, timeout=8) as response:
                 body = response.read()
@@ -102,7 +105,7 @@ def main():
         return
     if sys.argv[1:] != ["actions"]:
         raise SystemExit("Verification only")
-    command = re.fullmatch(r"promote ([a-f0-9]{64})", os.getenv("SSH_ORIGINAL_COMMAND", ""))
+    command = re.fullmatch(r"promote ([a-f0-9]{64}) (release(?:-[a-f0-9]{40}){3})", os.getenv("SSH_ORIGINAL_COMMAND", ""))
     current = ROOT / "current"
     if not command or not os.getuid() or not current.is_symlink() or readiness():
         raise SystemExit("Unprepared host or invalid request")
@@ -123,6 +126,7 @@ def promote(command, current):
     unpack(blob, stage)
     subprocess.run(["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
                    cwd=stage / "backend", check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["node", "--check", "server.mjs"], cwd=stage / "backend", check=True)
     stage.chmod(0o755)
     # A failed or missing privileged backup must leave the active release alone.
     subprocess.run(["sudo", "-n", "/usr/local/sbin/fixtrix-backup"], check=True)
@@ -132,7 +136,7 @@ def promote(command, current):
         restart()
         for attempt in range(6):
             try:
-                healthy()
+                healthy(command[2])
                 return
             except Exception:
                 if attempt == 5:
@@ -141,7 +145,15 @@ def promote(command, current):
     except BaseException:
         switch("current", old)
         restart()
-        raise SystemExit("Release failed. Previous target restored. Verify health.")
+        for _ in range(12):
+            try:
+                with urlopen("http://127.0.0.1:4100/admin", timeout=3) as response:
+                    if b"Admin Login" in response.read():
+                        raise SystemExit("Release failed. Previous target restored and login responded.")
+            except (OSError, ValueError):
+                pass
+            time.sleep(2)
+        raise SystemExit("Previous target restored but service health failed. Operator required.")
 
 
 def install_access():

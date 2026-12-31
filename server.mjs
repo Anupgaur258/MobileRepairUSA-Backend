@@ -18,6 +18,7 @@ if (!process.env.TEST_MODE && existsSync(".env")) process.loadEnvFile(".env");
 const env = process.env,
   port = Number(env.PORT || 4100),
   origin = env.PUBLIC_URL || "http://localhost:" + port;
+const releaseId = "development"; // Set by the verified production packaging step.
 const Stripe = env.STRIPE_KEY ? (await import("stripe")).default : null;
 const admin = env.ADMIN_EMAIL?.toLowerCase(),
   stripe = env.STRIPE_KEY && new Stripe(env.STRIPE_KEY);
@@ -970,6 +971,12 @@ http
     res.setHeader("Cache-Control", "no-store");
     try {
       const path = new URL(req.url, origin).pathname;
+      if (path === "/healthz" && req.method === "GET") {
+        check(await get("seed"), "Database not ready");
+        res.setHeader("Content-Type","application/json");
+        res.end(JSON.stringify({ok:true, release:releaseId}));
+        return;
+      }
       if (path === "/rider" || path === "/rider/") {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         res.setHeader("Referrer-Policy", "no-referrer");

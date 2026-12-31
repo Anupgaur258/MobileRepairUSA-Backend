@@ -298,6 +298,48 @@ try {
       (r.request().url().startsWith(url) || r.request().url().startsWith(panelUrl)) ? r.continue() : r.abort(),
     );
     page.setDefaultTimeout(6000);
+    const domain = "https://fixtrix.net";
+    const bot = await browser.newPage({javaScriptEnabled:false, userAgent:"Googlebot",viewport:{width:390,height:844}});
+    const xml = await (await bot.request.get(url+"/sitemap.xml")).text();
+    const urls = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map(m=>m[1]);
+    assert.equal(new Set(urls).size,18);
+    assert.match(await (await bot.request.get(url+"/robots.txt")).text(),/Allow: \/\s+Sitemap: https:\/\/fixtrix.net\/sitemap.xml/);
+    const titles=new Set(), descriptions=new Set(), links=new Set();
+    const started=Date.now();
+    for(const address of urls){
+      assert.ok(address.startsWith(domain+"/"));
+      const response=await bot.goto(url+address.slice(domain.length));
+      assert.equal(response.status(),200,address);
+      assert.ok(!response.headers()["x-robots-tag"]);
+      const meta=await bot.evaluate(()=>{
+        const read=q=>document.querySelector(q)?.content;
+        return {title:document.title,desc:read('meta[name=description]'),robots:read('meta[name=robots]'),
+          canonical:document.querySelector('link[rel=canonical]').href,
+          graph:JSON.parse(document.querySelector('script[type="application/ld+json"]').textContent)["@graph"],
+          h1:document.querySelectorAll("h1").length, fits:document.documentElement.scrollWidth<=innerWidth,
+          image:read('meta[property="og:image"]'),twitter:read('meta[name="twitter:image"]'),
+          links:Array.from(document.querySelectorAll('a[href],link[rel=icon],img[src]'),e=>e.href||e.src)};
+      });
+      assert.equal(meta.h1,1,address);
+      assert.ok(meta.fits,address);
+      assert.equal(meta.canonical,address);
+      assert.match(meta.robots,/^index,/);
+      assert.match(meta.title,/FIXTRIX/);
+      assert.ok(meta.desc);
+      titles.add(meta.title); descriptions.add(meta.desc);
+      assert.equal(meta.image,meta.twitter);
+      assert.ok(meta.image.startsWith(domain+"/"));
+      links.add(meta.image.slice(domain.length));
+      for(const type of ["Organization","WebSite",...(address===domain+"/"?[]:["BreadcrumbList"]),...(address.endsWith("/services")?["Service"]:[])])
+        assert.ok(meta.graph.some(g=>g["@type"]===type),address);
+      for(const link of meta.links)if(link.startsWith(url+"/"))links.add(new URL(link).pathname);
+    }
+    assert.equal(titles.size,18);assert.equal(descriptions.size,18);
+    links.add("/brand/logo.png");
+    for(const link of links)assert.equal((await bot.request.get(url+link)).status(),200,link);
+    for(const link of ["/admin","/customer.html","/api"])assert.match((await bot.request.get(url+link)).headers()["x-robots-tag"],/noindex/);
+    console.log("SEO crawl, 18 pages and",links.size,"internal targets in",Date.now()-started,"ms");
+    await bot.close();
     await page.goto(url);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator(".hero h1").waitFor();
@@ -309,8 +351,8 @@ try {
       assert.equal(await page.locator('a[href*="admin" i]').count(),0);
       if (width < 1025) {
         await page.click("#menu");
-        await page.click('#directory a[href="#services"]');
-      } else await page.click('#nav a[href="#services"]');
+        await page.click('#directory a[href="/services"]');
+      } else await page.click('#nav a[href="/services"]');
       await page.waitForSelector(".repair-card");
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     }
@@ -408,6 +450,21 @@ try {
     assert.equal(await page.locator("[name=code]").count(), 0);
     await page.click("form button");
     await page.waitForSelector("#search");
+    await page.getByRole("button",{name:"SEO",exact:true}).click();
+    await page.selectOption("#seo-page","faq");
+    await page.fill("[name=slug]","/answers");
+    await page.fill("[name=title]","FIXTRIX answers");
+    await page.uncheck("[name=index]");
+    await page.click("button:has-text('Save SEO')");
+    await page.waitForFunction(()=>document.querySelector("[name=canonical]")?.placeholder.endsWith("/answers"));
+    const oldFaq = await page.request.get(url+"/faq",{maxRedirects:0});
+    assert.equal(oldFaq.status(),301);
+    assert.equal(oldFaq.headers().location,"/answers");
+    const answer = await page.request.get(url+"/answers");
+    assert.match(await answer.text(),/<title>FIXTRIX answers<\/title>/);
+    assert.match(answer.headers()["x-robots-tag"],/noindex/);
+    assert.doesNotMatch(await (await page.request.get(url+"/sitemap.xml")).text(),/answers|faq/);
+    await page.getByRole("button",{name:"Bookings",exact:true}).click();
     await page.fill("#search","Guest blank");
     await page.getByText(/No description provided/).first().waitFor();
     await page.fill("#search", "Mobile user");

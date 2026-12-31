@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path("/var/www/mbbrep")
 LIMIT = 32 * 1024 * 1024
-FILES = {"backend/server.mjs", "backend/media.mjs", "backend/rider.html", "backend/package.json",
+FILES = {"backend/seo.mjs", "backend/server.mjs", "backend/media.mjs", "backend/rider.html", "backend/package.json",
          "backend/package-lock.json", "admin/index.html"}
 
 
@@ -58,7 +58,7 @@ def healthy(expected):
             if json.load(response) != {"ok": True, "release": expected}:
                 raise ValueError("Unexpected running revision")
         for route, marker in [("/", b"FIXTRIX"), ("/admin", b"Admin Login"), ("/booking", b"Repair description (optional)"),
-                              ("/rider", b"<html")]:
+                              ("/sitemap.xml", b"<urlset"), ("/robots.txt", b"Sitemap:"), ("/rider", b"<html")]:
             with urlopen(base + route, timeout=8) as response:
                 body = response.read()
                 if marker not in body or (route == "/booking" and b"#admin" in body):

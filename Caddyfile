@@ -1,4 +1,8 @@
-{$FIXTRIX_DOMAIN} {
+http://fixtrix.net, http://www.fixtrix.net, https://www.fixtrix.net {
+  redir https://fixtrix.net{uri} 301
+}
+
+https://fixtrix.net {
   encode gzip
   header {
     X-Content-Type-Options nosniff

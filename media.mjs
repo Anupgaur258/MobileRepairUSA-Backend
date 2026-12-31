@@ -27,7 +27,7 @@ export function mediaStore(root, check) {
       check(Number(req.headers["content-length"]) <= max + 32768);
       await new Promise((ok, fail) => parse(req, res, err => err ? fail(err) : ok()));
       const data = JSON.parse(req.body.payload);
-      check(["service", "item", "report"].includes(data.action) && !data.delete && req.file);
+      check(["service", "item", "report", "seo"].includes(data.action) && !data.delete && req.file);
       const img = sharp(req.file.buffer, { limitInputPixels: 16000000, failOn: "warning" });
       const meta = await img.metadata();
       check(meta.format === formats.get(req.file.mimetype) && (meta.pages || 1) === 1);

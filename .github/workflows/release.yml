@@ -115,7 +115,7 @@ jobs:
           cd ..
           [[ $TARGET =~ ^release(-[0-9a-f]{40}){3}$ ]]
           sed -i "/^const releaseId = /s/development/$TARGET/" backend/server.mjs
-          tar -czf release.tgz frontend/dist admin/index.html backend/server.mjs backend/media.mjs backend/rider.html backend/package.json backend/package-lock.json
+          tar -czf release.tgz frontend/dist admin/index.html backend/server.mjs backend/seo.mjs backend/media.mjs backend/rider.html backend/package.json backend/package-lock.json
           mkdir "$RUNNER_TEMP/bundle"
           tar -xzf release.tgz -C "$RUNNER_TEMP/bundle"
           cd "$RUNNER_TEMP/bundle/backend"
@@ -124,7 +124,7 @@ jobs:
           server=$!
           trap 'kill "$server" 2>/dev/null || true' EXIT
           curl --retry 6 --retry-connrefused -fsS http://127.0.0.1:4396/healthz | jq -e --arg id "$TARGET" '.ok and .release==$id'
-          for route in / /admin /booking /customer.html /rider; do
+          for route in / /sitemap.xml /robots.txt /admin /booking /customer.html /rider; do
             curl -fsS "http://127.0.0.1:4396$route" -o /dev/null
           done
       - uses: actions/upload-artifact@v4

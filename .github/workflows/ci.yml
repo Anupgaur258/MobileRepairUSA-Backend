@@ -22,6 +22,7 @@ jobs:
       - run: npm audit --audit-level=high
       - run: python3 -m py_compile receive.py backup.py
       - run: python3 release_test.py
+      - run: node seo.test.mjs
       - run: node --check media.mjs
       - run: node --check server.mjs
       - run: npm test

@@ -1,3 +1,4 @@
+import { createSEO } from "./seo.mjs";
 import { mediaStore } from "./media.mjs";
 ﻿import http from "node:http";
 import { isIP } from "node:net";
@@ -481,6 +482,7 @@ async function snapshot(u) {
   });
   if (u.staff)
     Object.assign(base, {
+      seo: seo.pages(),
       customers: (await all("user")).map(({ email, disabled }) => ({
         email,
         disabled,
@@ -566,6 +568,7 @@ async function api(b, req, res, image) {
       trip: tracking(j, staff),
     }));
   }
+  if (staff && a === "seo") return seo.update(b,image);
   if (staff && a === "settings") {
     const start = Number(b.start),
       end = Number(b.end);
@@ -965,12 +968,17 @@ async function api(b, req, res, image) {
 // The VPS uses lowercase directories. Support the original release layout too.
 const frontendRoot = existsSync("../frontend/dist") ? "../frontend/dist" : "../Frontend/dist";
 const adminPage = existsSync("../admin/index.html") ? "../admin/index.html" : "../Admin/index.html";
+const seo = await createSEO({get,save,all,jobList,settings,check,media,frontendRoot,env,releaseId});
 http
   .createServer(async (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "no-store");
     try {
-      const path = new URL(req.url, origin).pathname;
+      const url = new URL(req.url, origin);
+      const path = url.pathname;
+      if (/^\/(admin|account|portal|api|rider|healthz|customer\.html)(\/|$)/i.test(path))
+        res.setHeader("X-Robots-Tag","noindex, nofollow, noarchive");
+      if (["GET","HEAD"].includes(req.method) && await seo.serve(req,res,url)) return;
       if (path === "/healthz" && req.method === "GET") {
         check(await get("seed"), "Database not ready");
         res.setHeader("Content-Type","application/json");
@@ -985,7 +993,8 @@ http
         return;
       }
       if (path.startsWith("/media/") && req.method === "GET") {
-        await media.serve(path, await userFor(req), get, ownsRepair, res);
+        if (!path.startsWith("/media/general/")) res.setHeader("X-Robots-Tag","noindex");
+        await media.serve(path, await userFor(req), id=>id.startsWith("seo-")?seo.lookupImage(id):get(id), ownsRepair, res);
         return;
       }
       if (path === "/api") {
@@ -1018,7 +1027,7 @@ http
       }
       const isAdmin = path === "/admin" || path === "/admin/";
       if (
-        ["/tracking", "/portal", "/account", "/track"].includes(
+        ["/portal", "/account"].includes(
           path.replace(/\/$/, ""),
         )
       ) {
@@ -1028,13 +1037,12 @@ http
         res.end();
         return;
       }
-      const file = isAdmin
-        ? adminPage
-        : path === "/"
-          ? frontendRoot + "/index.html"
-          : /^\/[a-z-]+(?:\/[a-z-]+)?\/?$/.test(path)
-            ? frontendRoot + path.replace(/\/$/, "") + "/index.html"
-            : frontendRoot + path;
+      const file = isAdmin ? adminPage : frontendRoot + path;
+      if ((!isAdmin && path !== "/customer.html" && !/^\/(?:assets\/[\w.-]+\.(?:js|css|svg|woff2|png|jpg)|[\w-]+\.svg)$/.test(path)) || !existsSync(file)) {
+        res.writeHead(404, {"Content-Type":"text/plain; charset=utf-8","X-Robots-Tag":"noindex"});
+        res.end("Page not found");
+        return;
+      }
       check(
         isAdmin ||
           resolve(file).startsWith(
@@ -1044,6 +1052,7 @@ http
       );
       const type = {
         ".html": "text/html; charset=utf-8",
+        ".woff2": "font/woff2",
         ".css": "text/css",
         ".js": "text/javascript",
         ".svg": "image/svg+xml",
@@ -1052,14 +1061,7 @@ http
       }[extname(file)];
       check(type);
       res.setHeader("Content-Type", type);
-      if (!isAdmin && file.endsWith("/index.html")) {
-        res.end(
-          readFileSync(file, "utf8").replace(
-            '<html lang="en">',
-            '<html lang="en" data-connected>',
-          ),
-        );
-      } else res.end(readFileSync(file));
+      res.end(readFileSync(file));
     } catch (e) {
       res.statusCode = 400;
       res.end(

@@ -1,0 +1,13 @@
+[Unit]
+Description=FIXTRIX verified local SQLite and application backup
+ConditionPathExists=/etc/fixtrix/backup.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fixtrix-backup
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+Nice=15
+IOSchedulingClass=idle

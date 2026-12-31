@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 const derive = promisify(scrypt);
 const denied =
@@ -16,17 +16,14 @@ export function mobileAccounts({
     env.TWILIO_TOKEN &&
     env.TWILIO_VERIFY_SID
   );
-  const limits = new Map();
-  setInterval(() => {
-    for (const [key, v] of limits) if (v.until < Date.now()) limits.delete(key);
-  }, 60000).unref();
-  function throttle(key, max, delay) {
-    const now = Date.now();
-    let v = limits.get(key);
-    if (!v || now >= v.until) v = { count: 0, next: 0, until: now + 900000 };
-    check(now >= v.next && v.count < max, denied);
-    v.next = now + delay * 2 ** Math.min(v.count++, 8);
-    limits.set(key, v);
+  const limitId=key=>"limit:"+createHash("sha256").update(key).digest("hex");
+  async function throttle(key,max,delay){
+    const id=limitId(key), now=Date.now();
+    let v=await get(id);
+    if(!v||now>=v.until)v={id,count:0,next:0,until:now+900000};
+    check(now>=v.next&&v.count<max,denied);
+    v.next=now+delay*2**Math.min(v.count++,8);
+    await save("limit",v);
   }
   function normalize(value) {
     check(typeof value === "string" && value.length <= 30, denied);
@@ -63,45 +60,42 @@ export function mobileAccounts({
       (await response.json()).status === (code ? "approved" : "pending")
     );
   }
-  let busy = false;
+  const busy=new Set();
   async function authenticate(b, ip) {
-    const reset = ["pinSend", "pinReset"].includes(b.action);
-    check(
-      !reset || recovery,
-      "SMS reset unavailable. Contact FIXTRIX for help.",
-    );
-    throttle((reset ? "reset:" : "pin:") + ip, reset ? 10 : 20, 0);
-    const phone = normalize(b.phone);
-    const gate =
-      b.action === "pinSend" ? "send:" : reset ? "reset-code:" : "login:";
-    throttle(
-      gate + phone,
-      b.action === "pinSend" ? 3 : 5,
-      b.action === "pinSend" ? 60000 : 1500,
-    );
-    check(!busy, denied);
-    busy = true;
-    try {
+    const sending=["pinSend","enrollSend"].includes(b.action);
+    const reset=b.action==="pinReset";
+    const phone=normalize(b.phone);
+    const gate=sending?"send:":reset?"reset-code:":"login:";
+    const keys=["ip:"+ip,"phone:"+phone];
+    check(keys.every(k=>!busy.has(k)),denied);
+    keys.forEach(k=>busy.add(k));
+    try{
+      await throttle((sending?"send-ip:":"pin-ip:")+ip,sending?10:20,0);
+      await throttle(gate+phone,sending?3:5,sending?60000:1500);
       const id = "user:" + phone;
       const old = await get(id);
-      if (b.action === "pinSend") {
-        if (old?.mobile && !old.disabled)
-          await verify(phone).catch(() => false);
+      if(sending){
+        check(recovery,"SMS verification unavailable. Contact FIXTRIX.");
+        if(b.action==="enrollSend"||old?.mobile&&!old.disabled){
+          const sent=await verify(phone).catch(()=>false);
+          if(b.action==="enrollSend")check(sent,"Unable to request an SMS code. Retry later.");
+        }
         return {};
       }
       check(
         typeof b.pin === "string" && /^\d{6}$/.test(b.pin),
         "Enter a six-digit PIN.",
       );
-      if (reset)
+      if(reset||(!old&&b.action==="book")){
+        check(recovery,"SMS verification unavailable. Contact FIXTRIX.");
         check(
-          old?.mobile &&
-            !old.disabled &&
+          (!reset||old?.mobile&&!old.disabled)&&
             typeof b.code === "string" &&
             /^\d{4,10}$/.test(b.code) &&
             (await verify(phone, b.code).catch(() => false)),
           denied,
         );
+      }
       const salt = (!reset && old?.salt) || randomBytes(16).toString("hex");
       const hash = await derive(b.pin, salt, 64, {
         N: 131072,
@@ -123,6 +117,7 @@ export function mobileAccounts({
           id,
           email: phone,
           mobile: phone,
+          verifiedAt:new Date().toISOString(),
           customerId: old?.customerId || randomUUID(),
           salt,
           hash: hash.toString("hex"),
@@ -133,10 +128,10 @@ export function mobileAccounts({
             if (s.email === phone) sessions.delete(key);
         }
       }
-      limits.delete("login:" + phone);
+      await save("limit",{id:limitId("login:"+phone),until:0});
       return { account, fresh: !old };
     } finally {
-      busy = false;
+      keys.forEach(k=>busy.delete(k));
     }
   }
   return { authenticate, recovery, normalize };

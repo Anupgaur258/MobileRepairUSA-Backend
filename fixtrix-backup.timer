@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly FIXTRIX snapshot
+
+[Timer]
+OnCalendar=*-*-* 03:10:00 UTC
+RandomizedDelaySec=900
+Persistent=true
+
+[Install]
+WantedBy=timers.target

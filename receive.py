@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path("/var/www/mbbrep")
 LIMIT = 32 * 1024 * 1024
-FILES = {"backend/mobile.mjs", "backend/seo.mjs", "backend/server.mjs", "backend/media.mjs", "backend/rider.html", "backend/package.json",
+FILES = {"RELEASE", "backend/mobile.mjs", "backend/seo.mjs", "backend/server.mjs", "backend/media.mjs", "backend/rider.html", "backend/package.json",
          "backend/package-lock.json", "admin/index.html"}
 
 
@@ -124,6 +124,11 @@ def promote(command, current):
     os.umask(0o022)
     stage = Path(tempfile.mkdtemp(dir=old.parent, prefix="release-"))
     unpack(blob, stage)
+    if (stage / "RELEASE").read_text().strip() != command[2]:
+        raise ValueError("Wrong release manifest")
+    if (old / "RELEASE").is_file() and (old / "RELEASE").read_text().strip() == command[2]:
+        healthy(command[2])
+        return
     subprocess.run(["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
                    cwd=stage / "backend", check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(["node", "--check", "server.mjs"], cwd=stage / "backend", check=True)
@@ -157,9 +162,9 @@ def promote(command, current):
 
 
 def install_access():
-    """One-time hPanel enrollment. No service changes or release privileges."""
+    """One-time Virtualizor enrollment. No service changes or release privileges."""
     if os.getuid() != 0:
-        raise SystemExit("Open the Hostinger administrator web console for access enrollment")
+        raise SystemExit("Open the CloudOnFire Virtualizor administrator web console for access enrollment")
     name = "fixtrix-deploy"
     host = subprocess.check_output(["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"], text=True)
     if host.split()[1] != "SHA256:TB+bSmR0PoHgxISGJE+4PhDeB4FpvJojtXQy1gpmgK4":

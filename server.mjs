@@ -141,9 +141,15 @@ const day = (i) => {
   });
   return new Date(Date.parse(local) + i * 86400000).toISOString().slice(0, 10);
 };
-// Rider links and the latest position exist only for an active trip, in memory.
+// Persist assignment and token digest only. Rotate the login password on restart.
 const trips = new Map();
 const moving = ["Out for pickup", "Out for delivery"];
+const tripDigest=token=>createHash("sha256").update(token).digest("hex");
+for(const row of await jobList()){
+  if(!moving.includes(row.status))continue;
+  const {assignment}=await get(row.id);
+  if(assignment?.expiry>Date.now())trips.set(row.id,{...assignment,password:randomBytes(12).toString("hex")});
+}
 function point(p) {
   check(
     p &&
@@ -181,14 +187,14 @@ function tracking(j, staff) {
 async function riderApi(b) {
   const t = activeTrip(b.id);
   check(
-    t && t.token === b.token,
+    t && typeof b.token==="string" && t.digest===tripDigest(b.token),
     "Trip closed or link expired. Stop sharing and contact FIXTRIX.",
   );
   if (b.action === "riderAccept") {
     check(!t.accepted, "Already accepted");
     const job=await get(b.id);
     check(job&&moving.includes(job.status)&&activeTrip(b.id)===t);
-    t.accepted = true;
+    job.assignment.accepted=t.accepted=true;
     await update(job,"Rider accepted assignment");
     return {};
   }
@@ -457,6 +463,7 @@ async function tick() {
       await update(j, "Appointment tomorrow");
     }
   }
+  for(const row of await all("limit"))if(row.until<Date.now()&&(await get(row.id))?.until<Date.now())await remove(row.id);
   await deliver();
 }
 // Keep read-modify-write operations ordered on the local test server.
@@ -500,6 +507,7 @@ async function snapshot(u) {
           j.hasPhoto = true;
           delete j.photo;
         }
+        delete j.assignment;
         if(!u.staff)delete j.internalNotes;
         return { ...j, trip: tracking(j, u.staff) };
       }),
@@ -556,7 +564,14 @@ async function api(b, req, res, image) {
     check(count < 25, "Try again in a few minutes");
     for (const id of trips.keys()) {
       const t = activeTrip(id);
-      if (t && t.password === b.password) return { id, token: t.token };
+      if(t&&t.password===b.password){
+        const token=randomBytes(32).toString("hex"),job=await get(id);
+        check(activeTrip(id)===t&&moving.includes(job.status));
+        job.assignment.digest=tripDigest(token);
+        await save("job",job);
+        t.digest=job.assignment.digest;
+        return {id,token};
+      }
     }
     attempts.set(key, count + 1);
     check(false, "Incorrect or expired assignment password");
@@ -568,7 +583,7 @@ async function api(b, req, res, image) {
     res.setHeader("Set-Cookie", "fx=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
     return {};
   }
-  if(["pinLogin","pinSend","pinReset"].includes(a)){
+  if(["pinLogin","pinSend","pinReset","enrollSend"].includes(a)){
     const {account}=await mobile.authenticate(b,ip);
     if(account)signMobile(account,res);
     return {};
@@ -800,12 +815,8 @@ async function api(b, req, res, image) {
     if (!moving.includes(j.status)) j.status = pickup ? moving[0] : moving[1];
     const phone = field(b.riderPhone, 30).replace(/[ ()-]/g, "");
     check(/^\+?\d{7,15}$/.test(phone), "Enter the rider phone number");
-    trips.set(j.id, {
-      phone,
-      password: randomBytes(8).toString("hex"),
-      token: randomBytes(32).toString("hex"),
-      expiry: Date.now() + 8 * 3600000,
-    });
+    j.assignment={phone,expiry:Date.now()+8*3600000};
+    trips.set(j.id,{...j.assignment,password:randomBytes(12).toString("hex")});
     return update(j, j.status + " · " + j.rider + " · ETA " + minutes + " min");
   }
   if (staff && a === "eta" && moving.includes(j.status)) {
@@ -822,6 +833,7 @@ async function api(b, req, res, image) {
     j.status =
       j.status === moving[0] ? "Arrived for pickup" : "Arrived for delivery";
     trips.delete(j.id);
+    delete j.assignment;
     delete j.eta;
     return update(j, j.status);
   }

@@ -11,13 +11,13 @@ const password = randomUUID(),
   admin = "admin@example.test";
 const url = "http://127.0.0.1:4391";
 const testDir = "data/test-" + randomUUID();
-const launch = () => spawn(process.execPath, ["server.mjs"], {
+const launch = () => spawn(process.execPath, ["--import","./verify.fixture.mjs","server.mjs"], {
   env: {
     SystemRoot: process.env.SystemRoot,
     DATA_DIR: testDir,
     PORT: "4391",
     PUBLIC_URL: url,
-    TEST_MODE: "yes",
+    TEST_MODE: "yes",TWILIO_SID:"local",TWILIO_TOKEN:"local",TWILIO_VERIFY_SID:"local",
     TRUST_LOCAL_PROXY: "1",
     STRIPE_WEBHOOK_SECRET:signingSecret,
     ADMIN_EMAIL: admin,
@@ -26,12 +26,12 @@ const launch = () => spawn(process.execPath, ["server.mjs"], {
   stdio: ["ignore", "pipe", "inherit"],
 });
 let p = launch();
-function client() {
+function client(ip="192.0.2.10") {
   let cookie = "";
   const call = async (action, data = {}, ok = true) => {
     const r = await fetch(url + "/api", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Forwarded-For":"192.0.2.10", cookie },
+      headers: { "Content-Type": "application/json", "X-Forwarded-For":ip, cookie },
       body: JSON.stringify({ action, ...data }),
     });
     cookie = r.headers.get("set-cookie")?.split(";")[0] || cookie;
@@ -70,7 +70,7 @@ try {
   const c = client(),
     a = client(),
     other = client();
-  await client()("pinSend",{phone:"2535550111"},false);
+  await client()("pinSend",{phone:"2535550111"});
   await a("login", { email: admin, password: password + "wrong" }, false);
   await a("login", { email: admin, password });
   await c("register", { email: "c@example.test", password });
@@ -238,7 +238,7 @@ try {
   let suffix=0;
   for (const optional of [{}, {description:null}, {description:""}, {description:"   "}]) {
     const guest = client();
-    const result = await guest("book", {...details, ...optional,phone:"253555014"+suffix++,pin:"012345",email:"c@example.test",service:"other-repair",slot:(await guest("state")).slots[0]});
+    const result = await guest("book", {...details, ...optional,phone:"253555014"+suffix++,pin:"012345",code:"321654",email:"c@example.test",service:"other-repair",slot:(await guest("state")).slots[0]});
     const job = (await guest("state")).jobs[0];
     assert.equal(job.id,result.id);
     assert.equal(job.description,"");
@@ -414,6 +414,9 @@ try {
       await guestPage.fill("[name="+key+"]",val);
     assert.equal(await guestPage.locator("[name=password]").count(),0);
     await guestPage.click("#next");
+    await guestPage.click("#send-code");
+    await guestPage.getByText(/SMS requested/).waitFor();
+    await guestPage.fill("[name=code]","321654");
     await guestPage.fill("[name=pin]","098765");
     await guestPage.check("[name=authorized]");
     await guestPage.click("#next");
@@ -454,6 +457,7 @@ try {
     await page.fill("[name=phone]", "2535550100");
     await page.fill("[name=email]", "c@example.test");
     await next();
+    await page.fill("[name=code]","321654");
     await page.fill("[name=pin]","012345");
     await page.waitForSelector('[aria-valuenow="86"]');
     await page.check("[name=authorized]");
@@ -599,12 +603,29 @@ try {
     assert.deepEqual(errors, []);
     console.log("Mobile browser passed");
   }
+  const restartClient=client("192.0.2.20");
+  const scheduled=await returningTrip();
+  async function returningTrip(){
+    const owner=client("192.0.2.21");
+    await owner("pinLogin",{phone:"2535550143",pin:"012345"});
+    const id=(await owner("book",{...details,phone:"2535550143",slot:(await owner("state")).slots.at(-1)})).id;
+    await a("status",{id,status:"Confirmed"});
+    await a("dispatch",{...dispatch,id});
+    const row=(await a("state")).jobs.find(j=>j.id===id);
+    assert.ok(!row.assignment);
+    const access=await client()("riderLogin",{password:row.trip.password});
+    await client()("riderAccept",access);
+    return access;
+  }
+  await restartClient("pinLogin",{phone:"2535550142",pin:"888888"},false);
   const stopped = once(p,"exit");
   p.kill();
   await stopped;
   p = launch();
   await once(p.stdout,"data");
   await c("login",{email:"c@example.test",password});
+  assert.ok((await client()("riderInfo",scheduled)).accepted);
+  await restartClient("pinLogin",{phone:"2535550142",pin:"012345"},false);
   const returning=client();
   await returning("pinLogin",{phone:"2535550140",pin:"012345"});
   assert.equal((await returning("state")).jobs.length,1);

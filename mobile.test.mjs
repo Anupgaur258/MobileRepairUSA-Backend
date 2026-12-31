@@ -29,12 +29,21 @@ const phone = "2535550101",
   pin = "012345";
 for (const invalid of ["12345", "1234567", "abcdef", 123456])
   await assert.rejects(
-    mobileAccounts(opts).authenticate(
+    mobileAccounts({...opts,get:()=>null,save:()=>{}}).authenticate(
       { action: "book", phone, pin: invalid },
       "a",
     ),
   );
-const { account } = await authenticate({ action: "book", phone, pin }, "a");
+const enroll={action:"book",phone,pin,code:"123456"};
+await assert.rejects(mobileAccounts({...opts,env:{}}).authenticate(enroll,"a"));
+rows.clear();
+await assert.rejects(authenticate(enroll,"a"));
+await assert.rejects(mobileAccounts(opts).authenticate(enroll,"b"));
+assert.ok(!rows.has("user:"+phone));
+rows.clear();
+approved=true;
+const {account}=await authenticate(enroll,"a");
+approved=false;
 assert.ok(
   !("pin" in account) && account.hash !== pin && account.hash.length === 128,
 );
@@ -44,6 +53,7 @@ await authenticate({ action: "pinSend", phone }, "a");
 const reset = { action: "pinReset", phone, code: "123456", pin: "007654" };
 await assert.rejects(authenticate(reset, "a"));
 assert.equal(rows.get(account.id).hash, account.hash);
+for(const row of rows.values())if(row.next)row.next=0;
 approved = true;
 await mobileAccounts(opts).authenticate(reset, "a");
 assert.equal(sessions.size, 0);

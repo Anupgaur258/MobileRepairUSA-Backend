@@ -92,7 +92,7 @@
         <address id="address"></address>
         <a id="call">Call customer</a><a id="map" target="_blank" rel="noreferrer">Directions</a>
         <p>
-          Share your location only for this trip. The admin and the customer
+          Keep this page visible while sharing. Switching apps pauses GPS. Share only for this trip. The admin and the customer
           can see your latest GPS position. Keep this page open and your screen
           awake.
         </p>
@@ -227,6 +227,9 @@
         );
       };
       el("stop").onclick = () => halt("Location sharing stopped.");
+      document.addEventListener("visibilitychange",()=>{
+        if(document.hidden&&active)halt("Sharing paused. Keep this page open and tap Allow to resume.");
+      });
       addEventListener("pagehide", () => halt("Location sharing stopped."));
       el("signin").onsubmit = async e => {
         e.preventDefault();

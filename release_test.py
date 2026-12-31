@@ -4,6 +4,7 @@ import io
 import os
 from pathlib import Path
 import sqlite3
+import shutil
 import tarfile
 import tempfile
 from unittest.mock import patch
@@ -32,15 +33,30 @@ with tempfile.TemporaryDirectory() as workspace:
     backup.snapshot(root, settings, root / "copies")
     target = next((root / "copies").iterdir())
     assert (target / "complete").exists()
-    db = sqlite3.connect(target / "shop.db")
+    restored = root / "isolated-restore"
+    restored.mkdir()
+    shutil.copyfile(target / "shop.db", restored / "shop.db")
+    db = sqlite3.connect(restored / "shop.db")
+    assert db.execute("pragma integrity_check").fetchone() == ("ok",)
     assert db.execute("SELECT id FROM records").fetchone() == ("test",)
     db.close()
     with tarfile.open(target / "state.tar") as archive:
-        assert archive.extractfile("uploads/sample.webp").read() == b"preserve"
+        for member in ["uploads/sample.webp", "configuration/app.env", "release/backend/server.mjs"]:
+            out = restored / member
+            out.parent.mkdir(exist_ok=True, parents=True)
+            out.write_bytes(archive.extractfile(member).read())
+        assert (restored / "uploads/sample.webp").read_bytes() == file.read_bytes()
+        assert (restored / "configuration/app.env").read_bytes() == env.read_bytes()
+        assert (restored / "release/backend/server.mjs").read_bytes() == (old / "backend/server.mjs").read_bytes()
     package = io.BytesIO()
     with tarfile.open(fileobj=package, mode="w:gz") as archive:
         for name in receive.FILES | {"frontend/dist/index.html", "frontend/dist/customer.html"}:
-            archive.add(old / "backend/server.mjs", name)
+            if name == "RELEASE":
+                manifest = root / "RELEASE"
+                manifest.write_text("release" + ("-" + "a"*40)*3)
+                archive.add(manifest, name)
+            else:
+                archive.add(old / "backend/server.mjs", name)
     digest = hashlib.sha256(package.getvalue()).hexdigest()
     with patch.object(receive, "ROOT", root), patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "promote " + digest + " release" + ("-" + "a"*40)*3}), \
          patch("pwd.getpwuid") as account, patch.object(receive, "readiness", return_value=[]), \

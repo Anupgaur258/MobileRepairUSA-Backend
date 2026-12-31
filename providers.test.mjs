@@ -27,6 +27,7 @@ if (process.argv[2] === "fixture") {
     return { status: "succeeded", id: "re_local" };
   };
   globalThis.fetch = async (url) => {
+    if(url.startsWith("https://verify.twilio.com/"))return Response.json({status:"approved"});
     if (url === "https://api.resend.com/emails")
       return Response.json({ id: "accepted" });
     if (url.startsWith("https://api.twilio.com/"))
@@ -54,7 +55,7 @@ if (process.argv[2] === "fixture") {
         ADMIN_PASSWORD: password,
         STRIPE_KEY: "fixture",
         STRIPE_WEBHOOK_SECRET: secret,
-        TWILIO_SID: "local",
+        TWILIO_SID: "local",TWILIO_VERIFY_SID:"local",
         TWILIO_TOKEN: "local",
         SMS_FROM: "+12535550101",
         RESEND_KEY: "local",
@@ -90,7 +91,7 @@ if (process.argv[2] === "fixture") {
     const { id } = await customer("book", {
       name: "Test",
       email: "test@example.test",
-      pin: "001234",
+      pin: "001234",code:"321654",
       phone: "+12535550100",
       sms: true,
       authorized: true,

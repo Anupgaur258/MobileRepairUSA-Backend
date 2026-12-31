@@ -77,28 +77,28 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: Anupgaur258/MobileRepairUSA
           path: frontend
           ref: ${{ needs.revisions.outputs.frontend }}
           token: ${{ secrets.RELEASE_READ_TOKEN || github.token }}
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: Anupgaur258/MobileRepairUSA-Admin
           path: admin
           ref: ${{ needs.revisions.outputs.admin }}
           token: ${{ secrets.RELEASE_READ_TOKEN || github.token }}
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: Anupgaur258/MobileRepairUSA-Backend
           path: backend
           ref: ${{ needs.revisions.outputs.backend }}
           token: ${{ secrets.RELEASE_READ_TOKEN || github.token }}
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.24.0'
       - name: Test the combined Linux release
@@ -115,7 +115,9 @@ jobs:
           cd ..
           [[ $TARGET =~ ^release(-[0-9a-f]{40}){3}$ ]]
           sed -i "/^const releaseId = /s/development/$TARGET/" backend/server.mjs
-          tar -czf release.tgz frontend/dist admin/index.html backend/server.mjs backend/seo.mjs backend/mobile.mjs backend/media.mjs backend/rider.html backend/package.json backend/package-lock.json
+          printf '%s\n' "$TARGET" > RELEASE
+          tar -czf release.tgz RELEASE frontend/dist admin/index.html backend/server.mjs backend/seo.mjs backend/mobile.mjs backend/media.mjs backend/rider.html backend/package.json backend/package-lock.json
+          sha256sum release.tgz > release.sha256
           mkdir "$RUNNER_TEMP/bundle"
           tar -xzf release.tgz -C "$RUNNER_TEMP/bundle"
           cd "$RUNNER_TEMP/bundle/backend"
@@ -127,10 +129,12 @@ jobs:
           for route in / /sitemap.xml /robots.txt /admin /booking /customer.html /rider; do
             curl -fsS "http://127.0.0.1:4396$route" -o /dev/null
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ github.event_name == 'workflow_dispatch' && !inputs.deploy && 'dry-run' || needs.revisions.outputs.key }}
-          path: release.tgz
+          path: |
+            release.tgz
+            release.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -144,7 +148,7 @@ jobs:
     timeout-minutes: 10
     concurrency: fixtrix-production
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ needs.revisions.outputs.key }}
       - name: Reject stale releases after approval
@@ -153,6 +157,8 @@ jobs:
           TARGET: ${{ needs.revisions.outputs.key }}
         run: |
           set -euo pipefail
+          sha256sum -c release.sha256
+          test "$(tar -xOzf release.tgz RELEASE)" = "$TARGET"
           key=release
           for repo in MobileRepairUSA MobileRepairUSA-Backend MobileRepairUSA-Admin; do
             key="$key-$(gh api "repos/Anupgaur258/$repo/commits/main" --jq .sha)"
@@ -168,16 +174,21 @@ jobs:
           HOST_KEYS: ${{ secrets.VPS_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
+          test "$HOST" = 31.42.125.135
+          test "$PORT" = 22
           [[ $USERNAME =~ ^[a-z][a-z0-9_-]*$ && $USERNAME == fixtrix-deploy && $HOST =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && $PORT =~ ^[0-9]+$ ]]
           umask 077
           printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
           printf '%s\n' "$HOST_KEYS" > "$RUNNER_TEMP/hosts"
+          ssh-keygen -lf "$RUNNER_TEMP/hosts" | grep -Fq "SHA256:TB+bSmR0PoHgxISGJE+4PhDeB4FpvJojtXQy1gpmgK4 "
           digest=$(sha256sum release.tgz | cut -d' ' -f1)
           test "$(ssh-keygen -y -f "$RUNNER_TEMP/key" | ssh-keygen -lf - | awk '{print $2}')" = 'SHA256:AR6X2kt6PIWm6Fd+BmbZD3uRtn54TDfvixD3LaZ1X5U'
           remote=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/hosts" -o IdentitiesOnly=yes -i "$RUNNER_TEMP/key" -p "$PORT" "$USERNAME@$HOST")
           "${remote[@]}" verify
           "${remote[@]}" "promote $digest $TARGET" < release.tgz
           curl -fsS --max-time 15 https://fixtrix.net/healthz | jq -e --arg id "$TARGET" '.ok and .release==$id'
+          curl -fsS --max-time 15 https://fixtrix.net/sitemap.xml | grep -Fq "<urlset"
+          curl -fsS --max-time 15 https://fixtrix.net/robots.txt | grep -Fq "Sitemap: https://fixtrix.net/sitemap.xml"
           curl -fsS --max-time 15 https://fixtrix.net/admin -o admin.html
           grep -q 'Admin Login' admin.html
           curl -fsS --max-time 15 https://fixtrix.net/booking -o booking.html

@@ -1,3 +1,4 @@
+import { mobileAccounts } from "./mobile.mjs";
 import { createSEO } from "./seo.mjs";
 import { mediaStore } from "./media.mjs";
 ﻿import http from "node:http";
@@ -20,7 +21,7 @@ const env = process.env,
   port = Number(env.PORT || 4100),
   origin = env.PUBLIC_URL || "http://localhost:" + port;
 const releaseId = "development"; // Set by the verified production packaging step.
-const Stripe = env.STRIPE_KEY ? (await import("stripe")).default : null;
+const Stripe = (env.STRIPE_KEY||env.STRIPE_WEBHOOK_SECRET) ? (await import("stripe")).default : null;
 const admin = env.ADMIN_EMAIL?.toLowerCase(),
   stripe = env.STRIPE_KEY && new Stripe(env.STRIPE_KEY);
 const data = env.DATA_DIR || "data";
@@ -34,8 +35,8 @@ const channels = {
 // SQLite has a single writer. Keep only polling and scheduling fields in memory.
 const summaries = new Map();
 function indexJob(j) {
-  const { id, email, guestId, status, slot, checkout, reminded, published, review } = j;
-  summaries.set(id, { id, email, guestId, status, slot, checkout, reminded, published, review, events: j.history.length });
+  const { id, email, customerId, guestId, status, slot, checkout, reminded, published, review } = j;
+  summaries.set(id, { id, email, customerId, guestId, status, slot, checkout, reminded, published, review, events: j.history.length });
 }
 function jobList() {
   return db ? Array.from(summaries.values()).reverse() : all("job");
@@ -161,7 +162,7 @@ function activeTrip(id) {
     trips.delete(id);
     return;
   }
-  if (t.position && Date.now() - t.position.at > 60000) delete t.position;
+  if (t.position && Date.now() - t.position.timestamp > 60000) delete t.position;
   return t;
 }
 setInterval(() => {
@@ -185,7 +186,10 @@ async function riderApi(b) {
   );
   if (b.action === "riderAccept") {
     check(!t.accepted, "Already accepted");
+    const job=await get(b.id);
+    check(job&&moving.includes(job.status)&&activeTrip(b.id)===t);
     t.accepted = true;
+    await update(job,"Rider accepted assignment");
     return {};
   }
   if (b.action === "riderInfo") {
@@ -259,6 +263,12 @@ async function slots() {
 }
 const sessions = new Map(),
   attempts = new Map();
+const mobile=mobileAccounts({env,get,save,check,sessions});
+function signMobile(account,res){
+ const token=randomUUID();
+ sessions.set(token,{email:account.mobile,customerId:account.customerId,staff:false,expires:Date.now()+28800000});
+ res.setHeader("Set-Cookie","fx="+token+"; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800"+(origin.startsWith("https:")?"; Secure":""));
+}
 async function auth(b, ip) {
   const email = field(b.email).toLowerCase(),
     pw = field(b.password);
@@ -321,13 +331,14 @@ async function update(j, event) {
     origin +
     "/tracking";
   for (const channel of [
-    ...(channels.email ? ["email"] : []),
+    ...(channels.email && j.email ? ["email"] : []),
     ...(channels.sms && j.sms ? ["sms"] : []),
     ...(channels.whatsapp && j.whatsapp ? ["whatsapp"] : []),
   ])
     await save("notice", {
       id: randomUUID(),
       channel,
+      booking:j.id,
       to: channel === "email" ? j.email : j.phone,
       text,
       tries: 0,
@@ -363,6 +374,7 @@ async function deliver() {
             headers: email
               ? {
                   Authorization: "Bearer " + env.RESEND_KEY,
+                  "Idempotency-Key":n.id,
                   "Content-Type": "application/json",
                 }
               : {
@@ -387,6 +399,9 @@ async function deliver() {
           },
         );
         if (response.ok) {
+          const receipt=await response.json();
+          check(email?receipt.id:receipt.sid);
+          await save("noticeReceipt",{id:"receipt:"+n.id,channel:n.channel,booking:n.booking,at:stamp()});
           await remove(n.id);
           continue;
         }
@@ -407,6 +422,12 @@ async function sync(j) {
   try {
     const session = await stripe.checkout.sessions.retrieve(j.checkout);
     if (session.payment_status === "paid") {
+      check(session.currency==="usd"&&(!j.checkoutCents||j.checkoutCents===session.amount_total)&&session.payment_intent&&session.id===j.checkout);
+      if(j.payments.some(p=>p.id===session.payment_intent)){
+        delete j.checkout;
+        await save("job",j);
+        return;
+      }
       j.payments.push({
         id: session.payment_intent,
         cents: session.amount_total,
@@ -451,7 +472,7 @@ setInterval(
   60000,
 );
 function ownsRepair(u, j) {
-  return u.staff || (j.guestId ? j.guestId === u.guestId : !u.guestId && j.email === u.email);
+  return u.staff || (j.customerId ? j.customerId===u.customerId : u.customerId ? false : j.guestId ? j.guestId === u.guestId : !u.guestId && j.email === u.email);
 }
 const guestId = token => createHash("sha256").update(token).digest("hex");
 async function snapshot(u) {
@@ -461,6 +482,7 @@ async function snapshot(u) {
     services: await all("service"),
     slots: await slots(),
     reviews: jobs.filter((j) => j.published).map((j) => j.review),
+    pinRecovery:mobile.recovery,
     payments: !!stripe,
     channels,
   };
@@ -468,6 +490,7 @@ async function snapshot(u) {
   Object.assign(base, {
     email: u.email,
     staff: u.staff,
+    mobile:u.customerId?u.email:undefined,
     guest: !!u.guestId,
     jobs: jobs
       .filter((j) => ownsRepair(u, j))
@@ -477,20 +500,26 @@ async function snapshot(u) {
           j.hasPhoto = true;
           delete j.photo;
         }
+        if(!u.staff)delete j.internalNotes;
         return { ...j, trip: tracking(j, u.staff) };
       }),
   });
   if (u.staff)
     Object.assign(base, {
       seo: seo.pages(),
-      customers: (await all("user")).map(({ email, disabled }) => ({
+      customers: (await all("user")).map(({ email, disabled,customerId,mobile }) => ({
+        customerId,mobile,
         email,
         disabled,
       })),
       items: await all("item"),
+      alerts:(await all("notice")).map(({booking,channel,tries})=>({booking,channel,tries})),
+      receipts:(await all("noticeReceipt")).slice(-30).reverse(),
       pending: (await all("notice")).length,
       integrations: {
         Stripe: !!stripe,
+        "Stripe webhook":!!(stripe&&env.STRIPE_WEBHOOK_SECRET),
+        "PIN recovery":mobile.recovery,
         Email: !!(env.RESEND_KEY && env.EMAIL_FROM),
         SMS: !!(env.TWILIO_SID && env.TWILIO_TOKEN && env.SMS_FROM),
         WhatsApp: !!(env.TWILIO_SID && env.TWILIO_TOKEN && env.WHATSAPP_FROM),
@@ -539,6 +568,11 @@ async function api(b, req, res, image) {
     res.setHeader("Set-Cookie", "fx=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
     return {};
   }
+  if(["pinLogin","pinSend","pinReset"].includes(a)){
+    const {account}=await mobile.authenticate(b,ip);
+    if(account)signMobile(account,res);
+    return {};
+  }
   if (["login", "register"].includes(a)) {
     const key = await auth(b, ip);
     res.setHeader(
@@ -550,13 +584,14 @@ async function api(b, req, res, image) {
     );
     return {};
   }
-  let newGuest;
-  if (a === "book" && (!u || u.guestId)) {
-    const email = field(b.email || u?.email).toLowerCase();
-    check(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), "Enter a valid email");
-    if (!u) newGuest = "guest-" + (Date.now() + 2592000000) + "-" + randomBytes(32).toString("hex");
-    u = { email, staff: false, guestId: u?.guestId || guestId(newGuest) };
+  const createMobile=a==="book"&&!u;
+  if(a==="book"){
+    const key="booking:"+ip;
+    const count=attempts.get(key)||0;
+    check(count<12,"Too many requests. Try again in a few minutes.");
+    attempts.set(key,count+1);
   }
+  if(createMobile)u={staff:false};
   check(u, "Please sign in again");
   const staff = u.staff;
   if (a === "follow") {
@@ -659,10 +694,6 @@ async function api(b, req, res, image) {
     return {};
   }
   if (a === "book") {
-    const key = "booking:" + ip;
-    const count = attempts.get(key) || 0;
-    check(count < 12, "Too many requests. Try again in a few minutes.");
-    attempts.set(key, count + 1);
     const description = b.description ?? b.otherIssue ?? "";
     check(typeof description === "string" && description.length <= 500, "Use up to 500 characters");
     const service =
@@ -684,7 +715,7 @@ async function api(b, req, res, image) {
     check(["Drop-off", "Pickup"].includes(b.method));
     const j = {
       id: "FX-" + randomUUID().slice(0, 13).toUpperCase(),
-      email: u.email,
+      email: createMobile||u.customerId ? (b.email?field(b.email).toLowerCase():"") : u.email,
       name: field(b.name),
       phone: field(b.phone),
       device: field(b.device),
@@ -708,25 +739,53 @@ async function api(b, req, res, image) {
       qc: [],
     };
     check(/^\+?[0-9(). -]{7,30}$/.test(j.phone) && /^\d{7,15}$/.test(j.phone.replace(/\D/g, "")), "Check phone number");
+    if(createMobile||u.customerId)j.phone=mobile.normalize(j.phone);
     if (j.sms || j.whatsapp)
       check(
         /^\+\d{9,15}$/.test(j.phone),
         "Use international phone format e.g. +12535550100",
       );
+    check(!j.email||/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(j.email),"Check the email address");
+    let account;
+    if(createMobile||u.customerId){
+      if(createMobile){
+        const result=await mobile.authenticate(b,ip);
+        account=result.account;
+        check((await slots()).includes(j.slot),"Time unavailable. Select another slot.");
+        if(result.fresh)await save("user",account);
+        j.customerId=account.customerId;
+      }else{
+        check(j.phone===u.email,"Use your registered mobile number");
+        j.customerId=u.customerId;
+      }
+    }
     const result = await update(j, "Booking requested");
-    if (newGuest) res.setHeader("Set-Cookie", "fx=" + newGuest +
-      "; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000" +
-      (origin.startsWith("https:") ? "; Secure" : ""));
+    if(account)signMobile(account,res);
     return result;
   }
   const j = typeof b.id === "string" && b.id.startsWith("FX-") ? await get(b.id) : null;
   check(j && ownsRepair(u, j) && !locks.has(j.id), "Repair unavailable. Retry shortly.");
+  if(staff&&a==="internalNote"){
+    (j.internalNotes??=[]).push({at:stamp(),text:field(b.text,1000)});
+    await save("job",j);
+    return {};
+  }
   if (staff && a === "inspectionPhoto") return { photo: j.photo };
   const early = ["Requested", "Confirmed"].includes(j.status);
+  if(j.status==="Ready"&&a==="requestDelivery"&&!staff){
+    check(j.delivery!=="Requested"&&j.address,"Contact the shop about delivery.");
+    j.delivery="Requested";
+    return update(j,"Delivery requested");
+  }
+  if(j.status==="Ready"&&staff&&a==="rejectDelivery"){
+    check(j.delivery==="Requested"||j.method==="Pickup");
+    j.delivery="Declined";
+    return update(j,"Delivery declined. Contact the shop to arrange collection.");
+  }
   if (staff && a === "dispatch") {
     const pickup = j.status === "Confirmed" && j.method === "Pickup";
     check(
-      pickup || j.status === "Ready" || moving.includes(j.status),
+      pickup || (j.status === "Ready" && (j.delivery==="Requested" || (j.method==="Pickup" && !j.delivery))) || moving.includes(j.status),
       "Approve the booking or finish repair first.",
     );
     check(j.address, "Missing customer address");
@@ -737,6 +796,7 @@ async function api(b, req, res, image) {
     );
     j.rider = field(b.rider, 60);
     j.eta = new Date(Date.now() + minutes * 60000).toISOString();
+    if(j.status==="Ready")j.delivery="Approved";
     if (!moving.includes(j.status)) j.status = pickup ? moving[0] : moving[1];
     const phone = field(b.riderPhone, 30).replace(/[ ()-]/g, "");
     check(/^\+?\d{7,15}$/.test(phone), "Enter the rider phone number");
@@ -800,11 +860,11 @@ async function api(b, req, res, image) {
   if (a === "review" && !staff && j.status === "Completed") {
     j.review = field(b.text, 500);
     j.published = false;
-    return await save("job", j);
+    await save("job",j);return {};
   }
   if (a === "publish" && staff && j.review) {
     j.published = !j.published;
-    return await save("job", j);
+    await save("job",j);return {};
   }
   if (a === "sync" && stripe) {
     await sync(j);
@@ -828,7 +888,8 @@ async function api(b, req, res, image) {
       const s = await stripe.checkout.sessions.create({
         mode: "payment",
         payment_method_types: ["card"],
-        customer_email: j.email,
+        customer_email: j.email || undefined,
+        client_reference_id:j.id,
         invoice_creation: { enabled: true },
         line_items: [
           {
@@ -847,6 +908,7 @@ async function api(b, req, res, image) {
         cancel_url: origin + "/tracking",
       });
       j.checkout = s.id;
+      j.checkoutCents=cents;
       await save("job", j);
       return { url: s.url };
     } finally {
@@ -921,7 +983,7 @@ async function api(b, req, res, image) {
       Quoted: ["Quoted", "Rejected"],
       Authorized: ["Repairing"],
       Repairing: ["Ready"],
-      Ready: j.method === "Drop-off" ? ["Completed"] : [],
+      Ready: (j.method === "Drop-off" && !j.delivery || j.delivery==="Declined") ? ["Completed"] : [],
       "Arrived for delivery": ["Completed"],
     };
     check(next[j.status]?.includes(b.status), "Invalid status change");
@@ -996,6 +1058,28 @@ http
         if (!path.startsWith("/media/general/")) res.setHeader("X-Robots-Tag","noindex");
         await media.serve(path, await userFor(req), id=>id.startsWith("seo-")?seo.lookupImage(id):get(id), ownsRepair, res);
         return;
+      }
+      if(path==="/api/stripe/webhook"){
+        check(req.method==="POST"&&(stripe||env.TEST_MODE)&&env.STRIPE_WEBHOOK_SECRET);
+        const chunks=[];let size=0;
+        for await(const chunk of req){size+=chunk.length;check(size<=512000);chunks.push(chunk)}
+        let event;
+        try{event=Stripe.webhooks.constructEvent(Buffer.concat(chunks),req.headers["stripe-signature"],env.STRIPE_WEBHOOK_SECRET)}
+        catch{check(false,"Invalid signature")}
+        if(["checkout.session.completed","checkout.session.async_payment_succeeded","checkout.session.async_payment_failed","checkout.session.expired"].includes(event.type)){
+          const session=event.data.object;
+          await run(async()=>{
+            const row=(await jobList()).find(j=>j.checkout===session.id);
+            if(!row)return;
+            const job=await get(row.id);
+            if(job.checkout!==session.id)return;
+            if(event.type==="checkout.session.async_payment_failed"){
+              delete job.checkout;
+              await update(job,"Payment failed. Please retry.");
+            }else await sync(job);
+          });
+        }
+        res.end("ok");return;
       }
       if (path === "/api") {
         if (/^multipart\/form-data;/i.test(req.headers["content-type"] || "")) {

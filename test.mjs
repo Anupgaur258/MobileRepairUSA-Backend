@@ -1,3 +1,5 @@
+import Stripe from "stripe";
+const signingSecret=randomUUID();
 import sharp from "sharp";
 import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";
@@ -17,6 +19,7 @@ const launch = () => spawn(process.execPath, ["server.mjs"], {
     PUBLIC_URL: url,
     TEST_MODE: "yes",
     TRUST_LOCAL_PROXY: "1",
+    STRIPE_WEBHOOK_SECRET:signingSecret,
     ADMIN_EMAIL: admin,
     ADMIN_PASSWORD: password,
   },
@@ -58,9 +61,16 @@ try {
   const health = await (await fetch(url+"/healthz")).json();
   assert.equal(health.ok,true);
   assert.equal(health.release,"development");
+  const payload=JSON.stringify({type:"checkout.session.completed",data:{object:{id:"unknown"}}});
+  const signature=Stripe.webhooks.generateTestHeaderString({payload,secret:signingSecret});
+  for(const body of [payload+" ",payload,payload]){
+    const response=await fetch(url+"/api/stripe/webhook",{method:"POST",headers:{"stripe-signature":signature},body});
+    assert.equal(response.status,body===payload?200:400);
+  }
   const c = client(),
     a = client(),
     other = client();
+  await client()("pinSend",{phone:"2535550111"},false);
   await a("login", { email: admin, password: password + "wrong" }, false);
   await a("login", { email: admin, password });
   await c("register", { email: "c@example.test", password });
@@ -133,6 +143,8 @@ try {
       accuracy: 6,
     };
     await rider("riderLocation", loc, false);
+    await rider("riderLocation",{...loc,consent:true,timestamp:Date.now()-61000},false);
+    await rider("riderLocation",{...loc,consent:true,lat:95},false);
     await rider("riderLocation", { ...loc, consent: true });
     const tracking = (await c("follow")).find((x) => x.id === id).trip;
     assert.equal(tracking.link, undefined);
@@ -187,6 +199,9 @@ try {
   await status("Ready");
   await status("Completed", { cash: true }, false);
   assert.equal((await c("state")).jobs[0].invoice, undefined);
+  await other("requestDelivery",{id},false);
+  await a("rejectDelivery",{id});
+  await c("requestDelivery",{id});
   await sendRider("Out for delivery");
   await status("Completed", { cash: true });
   await c("message", { id, text: "Thank you" });
@@ -220,15 +235,27 @@ try {
     qty: 2,
     type: "Stock",
   });
+  let suffix=0;
   for (const optional of [{}, {description:null}, {description:""}, {description:"   "}]) {
     const guest = client();
-    const result = await guest("book", {...details, ...optional, email:"c@example.test",service:"other-repair",slot:(await guest("state")).slots[0]});
+    const result = await guest("book", {...details, ...optional,phone:"253555014"+suffix++,pin:"012345",email:"c@example.test",service:"other-repair",slot:(await guest("state")).slots[0]});
     const job = (await guest("state")).jobs[0];
     assert.equal(job.id,result.id);
     assert.equal(job.description,"");
     assert.ok(!(await c("state")).jobs.some(row=>row.id===result.id));
     await c("cancel", {id:result.id}, false);
+    await a("internalNote",{id:result.id,text:"staff only"});
+    assert.equal((await guest("state")).jobs[0].internalNotes,undefined);
+    await guest("internalNote",{id:result.id,text:"no"},false);
+    await guest("logout");
+    await guest("pinLogin",{phone:job.phone,pin:"012345"});
+    assert.equal((await guest("state")).jobs[0].id,result.id);
     await guest("cancel",{id:result.id});
+    if(suffix===1){
+      await guest("logout");
+      await guest("pinLogin",{phone:job.phone,pin:"222222"},false);
+      await guest("pinLogin",{phone:job.phone,pin:"012345"},false);
+    }
   }
   const item = (await a("state")).items[0];
   assert.equal(item.qty, 2);
@@ -343,6 +370,7 @@ try {
     await page.goto(url);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator(".hero h1").waitFor();
+    assert.equal(await page.locator(".city-map b").count(),12);
     await page.getByText("Good service",{exact:true}).waitFor();
     assert.equal(await page.getByText("Testimonials (sample)").count(),0);
     for (const width of [1440,820,390]) {
@@ -381,11 +409,12 @@ try {
     await guestPage.click("[data-k=day]");
     await guestPage.click("[data-k=time]");
     await guestPage.click("#next");
-    for (const v of ["Drop-off","Guest"]) await guestPage.click('[data-v="'+v+'"]');
-    for(const [key,val] of Object.entries({name:"Guest blank",email:"guest@example.test",address:"Tacoma WA",phone:"2535550100"}))
+    for (const v of ["Drop-off"]) await guestPage.click('[data-v="'+v+'"]');
+    for(const [key,val] of Object.entries({name:"Guest blank",email:"guest@example.test",address:"Tacoma WA",phone:"2535550101"}))
       await guestPage.fill("[name="+key+"]",val);
     assert.equal(await guestPage.locator("[name=password]").count(),0);
     await guestPage.click("#next");
+    await guestPage.fill("[name=pin]","098765");
     await guestPage.check("[name=authorized]");
     await guestPage.click("#next");
     await guestPage.click(".success a");
@@ -424,15 +453,20 @@ try {
     await page.fill("[name=name]", "Mobile user");
     await page.fill("[name=phone]", "2535550100");
     await page.fill("[name=email]", "c@example.test");
-    await page.fill("[name=password]", password);
     await next();
+    await page.fill("[name=pin]","012345");
     await page.waitForSelector('[aria-valuenow="86"]');
     await page.check("[name=authorized]");
     await next();
     await page.waitForSelector('[aria-valuenow="100"]');
     await page.click(".success a");
     await page.waitForSelector("#tracking article");
-    const mobile = (await c("state")).jobs.find(
+    await page.getByRole("button",{name:"Sign out"}).click();
+    await page.fill("[name=phone]","2535550100");
+    await page.fill("[name=pin]","012345");
+    await page.getByRole("button",{name:"Sign in",exact:true}).click();
+    await page.waitForSelector("#tracking article");
+    const mobile = (await a("state")).jobs.find(
       (j) => j.name === "Mobile user",
     );
     assert.equal(mobile.description,"Phone keeps restarting");
@@ -477,7 +511,7 @@ try {
     await page.click('article:visible [data-extra="Confirmed"]');
     await page.waitForSelector("article[data-status=Confirmed]");
     assert.equal(
-      (await c("state")).jobs.find((j) => j.id === mobile.id).status,
+      (await a("state")).jobs.find((j) => j.id === mobile.id).status,
       "Confirmed",
     );
     const dispatch = page.locator('article[data-status="Confirmed"] form[data-action="dispatch"]');
@@ -536,6 +570,11 @@ try {
       await page.getByText("Guest blank",{exact:true}).first().waitFor();
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     }
+    await page.fill("#find-customer","2535550101");
+    assert.equal(await page.locator("article:visible").count(),1);
+    await page.fill("#find-customer","Mobile user");
+    assert.match(await page.locator("article:visible").innerText(),/PIN set/);
+    await page.fill("#find-customer","");
     const history = page.locator("article").filter({hasText:"c@example.test"}).first();
     await history.locator("summary").click();
     await history.locator('[data-action="history"]').first().click();
@@ -566,6 +605,9 @@ try {
   p = launch();
   await once(p.stdout,"data");
   await c("login",{email:"c@example.test",password});
+  const returning=client();
+  await returning("pinLogin",{phone:"2535550140",pin:"012345"});
+  assert.equal((await returning("state")).jobs.length,1);
   assert.deepEqual(Buffer.from(await (await c.read(photo)).arrayBuffer()),bytes);
   assert.equal((await client().read(photo)).status,404);
   console.log("Private image upload, access and restart persistence passed");

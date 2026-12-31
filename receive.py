@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path("/var/www/mbbrep")
 LIMIT = 32 * 1024 * 1024
-FILES = {"backend/seo.mjs", "backend/server.mjs", "backend/media.mjs", "backend/rider.html", "backend/package.json",
+FILES = {"backend/mobile.mjs", "backend/seo.mjs", "backend/server.mjs", "backend/media.mjs", "backend/rider.html", "backend/package.json",
          "backend/package-lock.json", "admin/index.html"}
 
 

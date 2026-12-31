@@ -26,7 +26,7 @@ const catalog = {
   ],
   booking: [
     "Book a repair appointment",
-    "Choose your device, repair and appointment time at FIXTRIX. Request pickup or drop-off and book as a guest or with an account.",
+    "Choose your device, repair and appointment time at FIXTRIX. Request pickup or drop-off and use your mobile number and six-digit PIN.",
   ],
   pickup: [
     "Device pickup and drop-off",
@@ -127,7 +127,7 @@ const content = {
   tracking: [
     [
       "Open your repairs",
-      "Use the browser you booked with for guest tracking, or sign in with your customer account. Select the repair ID to check updates, approve quotes or review messages.",
+      "Sign in with your mobile number and six-digit PIN. Older bookings still use your email login or original guest browser. Select the repair ID to check updates, approve quotes or review messages.",
     ],
     [
       "Need help finding a booking?",
@@ -154,8 +154,8 @@ const content = {
       "We use contact details, device information, inspection photos and repair messages to manage bookings and support. An optional location pin helps coordinate pickup.",
     ],
     [
-      "Guest tracking",
-      "A browser cookie connects guests to their bookings. Keep your repair ID before clearing cookies. Contact the shop about your information.",
+      "Account access",
+      "A session connects your bookings to your account. Older guest bookings remain linked to the original browser. Keep your repair ID before clearing cookies. Contact the shop about your information.",
     ],
   ],
   terms: [

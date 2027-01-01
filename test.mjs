@@ -95,7 +95,10 @@ try {
   };
   await c("book", { ...details, expectedAmount: 9999 }, false);
   await c("book", { ...details, address: "" }, false);
-  await client()("book", details, false);
+  const firstGuest=client();
+  const guestBooking=await firstGuest("book",{...details,slot:slots.at(-1)});
+  assert.equal((await firstGuest("state")).jobs[0].id,guestBooking.id);
+  assert.equal((await client()("state")).jobs.length,0);
   await c("book", {...details, storage:""}, false);
   const { id } = await c("book", details);
   await other("book", details, false);
@@ -238,15 +241,8 @@ try {
     await a("internalNote",{id:result.id,text:"staff only"});
     assert.equal((await guest("state")).jobs[0].internalNotes,undefined);
     await guest("internalNote",{id:result.id,text:"no"},false);
-    await guest("logout");
-    await guest("pinLogin",{phone:job.phone,pin:"012345"});
     assert.equal((await guest("state")).jobs[0].id,result.id);
     await guest("cancel",{id:result.id});
-    if(suffix===1){
-      await guest("logout");
-      await guest("pinLogin",{phone:job.phone,pin:"222222"},false);
-      await guest("pinLogin",{phone:job.phone,pin:"012345"},false);
-    }
   }
   const item = (await a("state")).items[0];
   assert.equal(item.qty, 2);
@@ -598,7 +594,7 @@ try {
   const scheduled=await returningTrip();
   async function returningTrip(){
     const owner=client("192.0.2.21");
-    await owner("pinLogin",{phone:"2535550143",pin:"012345"});
+    await owner("login",{email:"c@example.test",password});
     const id=(await owner("book",{...details,phone:"2535550143",slot:(await owner("state")).slots.at(-1)})).id;
     await a("status",{id,status:"Confirmed"});
     await a("dispatch",{...dispatch,id});
@@ -618,8 +614,8 @@ try {
   assert.ok((await client()("riderInfo",scheduled)).accepted);
   await restartClient("pinLogin",{phone:"2535550142",pin:"012345"},false);
   const returning=client();
-  await returning("pinLogin",{phone:"2535550140",pin:"012345"});
-  assert.equal((await returning("state")).jobs.length,1);
+  await returning("login",{email:"c@example.test",password});
+  assert.ok((await returning("state")).jobs.some(job=>job.id===scheduled.id));
   assert.deepEqual(Buffer.from(await (await c.read(photo)).arrayBuffer()),bytes);
   assert.equal((await client().read(photo)).status,404);
   console.log("Private image upload, access and restart persistence passed");

@@ -499,7 +499,8 @@ async function userFor(req) {
   if (u && (u.expires < Date.now() || (await get("user:" + u.email))?.disabled))
     u = null;
   const guest = token?.match(/^guest-(\d{13})-[a-f0-9]{64}$/);
-  if (guest && Number(guest[1]) > Date.now()) {
+  const issuedAt = Number(guest?.[1]);
+  if (guest && issuedAt <= Date.now() && Date.now() - issuedAt < 30 * 86400000) {
     const id = guestId(token);
     const last = (await jobList()).find(j => j.guestId === id);
     if (last) u = { guestId: id, email: last.email, staff: false };

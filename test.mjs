@@ -98,7 +98,7 @@ try {
   const firstGuest=client();
   const guestBooking=await firstGuest("book",{...details,slot:slots.at(-1)});
   assert.equal((await firstGuest("state")).jobs[0].id,guestBooking.id);
-  assert.equal((await client()("state")).jobs.length,0);
+  assert.equal((await client()("state")).jobs,undefined);
   await c("book", {...details, storage:""}, false);
   const { id } = await c("book", details);
   await other("book", details, false);

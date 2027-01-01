@@ -1,5 +1,3 @@
-import Stripe from "stripe";
-const signingSecret=randomUUID();
 import sharp from "sharp";
 import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";
@@ -19,7 +17,6 @@ const launch = () => spawn(process.execPath, ["--import","./verify.fixture.mjs",
     PUBLIC_URL: url,
     TEST_MODE: "yes",TWILIO_SID:"local",TWILIO_TOKEN:"local",TWILIO_VERIFY_SID:"local",
     TRUST_LOCAL_PROXY: "1",
-    STRIPE_WEBHOOK_SECRET:signingSecret,
     ADMIN_EMAIL: admin,
     ADMIN_PASSWORD: password,
   },
@@ -61,12 +58,6 @@ try {
   const health = await (await fetch(url+"/healthz")).json();
   assert.equal(health.ok,true);
   assert.equal(health.release,"development");
-  const payload=JSON.stringify({type:"checkout.session.completed",data:{object:{id:"unknown"}}});
-  const signature=Stripe.webhooks.generateTestHeaderString({payload,secret:signingSecret});
-  for(const body of [payload+" ",payload,payload]){
-    const response=await fetch(url+"/api/stripe/webhook",{method:"POST",headers:{"stripe-signature":signature},body});
-    assert.equal(response.status,body===payload?200:400);
-  }
   const c = client(),
     a = client(),
     other = client();

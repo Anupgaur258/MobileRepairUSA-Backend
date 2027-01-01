@@ -6,6 +6,7 @@ const denied =
 export function mobileAccounts({
   env,
   get,
+  all = async () => [],
   save,
   check,
   sessions,
@@ -61,6 +62,20 @@ export function mobileAccounts({
     );
   }
   const busy=new Set();
+  const pinReservations=new Set();
+  async function requireUniquePin(pin, exceptId) {
+    const key=createHash("sha256").update(pin).digest("hex");
+    check(!pinReservations.has(key),"That PIN is already being set. Choose another six-digit PIN.");
+    pinReservations.add(key);
+    try {
+      for (const account of await all("user")) {
+        if (account.id===exceptId || !account.mobile || account.disabled || !account.salt || !account.hash) continue;
+        const derived=await derive(pin,account.salt,64,{N:131072,r:8,p:1,maxmem:192*1024*1024});
+        const stored=Buffer.from(account.hash,"hex");
+        check(stored.length!==derived.length||!timingSafeEqual(derived,stored),"That PIN is already in use. Choose a different six-digit PIN.");
+      }
+    } finally { pinReservations.delete(key); }
+  }
   async function authenticate(b, ip) {
     const sending=["pinSend","enrollSend"].includes(b.action);
     const reset=b.action==="pinReset";
@@ -95,6 +110,7 @@ export function mobileAccounts({
             (await verify(phone, b.code).catch(() => false)),
           denied,
         );
+        await requireUniquePin(b.pin,reset?id:undefined);
       }
       const salt = (!reset && old?.salt) || randomBytes(16).toString("hex");
       const hash = await derive(b.pin, salt, 64, {
@@ -111,6 +127,7 @@ export function mobileAccounts({
             timingSafeEqual(hash, Buffer.from(old.hash, "hex")),
           denied,
         );
+        await requireUniquePin(b.pin,old.id);
       } else {
         check(reset || b.action === "book", denied);
         account = {
@@ -134,5 +151,23 @@ export function mobileAccounts({
       keys.forEach(k=>busy.delete(k));
     }
   }
-  return { authenticate, recovery, normalize };
+  async function authenticatePinOnly(b, ip) {
+    check(typeof b.pin === "string" && /^\d{6}$/.test(b.pin), "Enter your six-digit PIN.");
+    await throttle("pin-only-ip:" + ip, 8, 2000);
+    const matches = [];
+    for (const account of await all("user")) {
+      if (!account.mobile || account.disabled || !account.salt || !account.hash) continue;
+      const hash = await derive(b.pin, account.salt, 64, {
+        N: 131072,
+        r: 8,
+        p: 1,
+        maxmem: 192 * 1024 * 1024,
+      });
+      const stored = Buffer.from(account.hash, "hex");
+      if (stored.length === hash.length && timingSafeEqual(hash, stored)) matches.push(account);
+    }
+    check(matches.length === 1, denied);
+    return { account: matches[0] };
+  }
+  return { authenticate, authenticatePinOnly, recovery, normalize };
 }

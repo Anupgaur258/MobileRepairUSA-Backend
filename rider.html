@@ -91,6 +91,10 @@
         <small>Customer address</small>
         <address id="address"></address>
         <a id="call">Call customer</a><a id="map" target="_blank" rel="noreferrer">Directions</a>
+        <section id="pickup-confirm" hidden>
+          <p>Ask the customer for the four-digit pickup code before taking the device.</p>
+          <form id="pickup-form"><label>Customer pickup code<input id="pickup-code" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" required></label><button>Confirm device pickup</button></form>
+        </section>
         <p>
           Keep this page visible while sharing. Switching apps pauses GPS. Share only for this trip. The admin and the customer
           can see your latest GPS position. Keep this page open and your screen
@@ -146,6 +150,7 @@
             el("customer").textContent = trip.customer;
             el("call").href = "tel:" + trip.phone.replace(/[^+0-9]/g, "");
             el("map").href = "https://www.google.com/maps/dir/?api=1&destination=" + encodeURIComponent(trip.address);
+            el("pickup-confirm").hidden = !trip.pickupConfirmationRequired;
           }
           el("stage").textContent = trip.status;
           el("job").textContent = trip.id;
@@ -179,6 +184,16 @@
           id = token = undefined;
         }
       }
+      el("pickup-form").onsubmit = async (event) => {
+        event.preventDefault();
+        try {
+          await post("riderConfirmPickup", { code: el("pickup-code").value });
+          el("pickup-confirm").hidden = true;
+          el("pickup-code").value = "";
+          say("Pickup confirmed.");
+          await checkTrip();
+        } catch (e) { el("error").textContent = e.message; }
+      };
       el("start").onclick = () => {
         if (!isSecureContext || !navigator.geolocation) {
           say("Open this link over HTTPS and enable browser location access.");

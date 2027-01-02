@@ -97,6 +97,12 @@ try {
   await c("book", { ...details, address: "" }, false);
   const firstGuest=client();
   const guestBooking=await firstGuest("book",{...details,slot:slots.at(-1)});
+  const draft = new URL(guestBooking.emailUrl);
+  assert.equal(draft.protocol,"mailto:");
+  assert.equal(draft.pathname,"fixtrix42@gmail.com");
+  assert.ok(draft.searchParams.get("subject").includes(guestBooking.id));
+  for(const value of [details.name, details.phone, details.address, details.model, slots.at(-1)])
+    assert.ok(draft.searchParams.get("body").includes(value));
   assert.equal((await firstGuest("state")).jobs[0].id,guestBooking.id);
   assert.equal((await client()("state")).jobs,undefined);
   await c("book", {...details, storage:""}, false);
@@ -356,9 +362,12 @@ try {
     await bot.close();
     await page.goto(url);
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.locator(".hero h1").waitFor();
-    assert.equal(await page.locator(".city-list a").count(),12);
-    assert.equal(await page.locator(".city-map i[title]").count(),12);
+    await page.locator(".home-repair h1").waitFor();
+    assert.equal(await page.locator(".hero").count(),0);
+    const cityLinks = await page.locator(".city-list a").evaluateAll(nodes=>nodes.map(n=>n.href));
+    assert.equal(new Set(cityLinks).size,12);
+    assert.equal(await page.locator(".city-list a svg").count(),12);
+    assert.deepEqual(await page.locator(".city-map a").evaluateAll(nodes=>nodes.map(n=>n.href)),cityLinks);
     await page.getByText("Good service",{exact:true}).waitFor();
     assert.equal(await page.getByText("Testimonials (sample)").count(),0);
     for (const width of [1440,820,390]) {
@@ -408,7 +417,10 @@ try {
     await guestPage.fill("[name=pin]","098765");
     await guestPage.check("[name=authorized]");
     await guestPage.click("#next");
-    await guestPage.click(".success a");
+    const email = new URL(await guestPage.locator('.success a[href^="mailto:"]').getAttribute("href"));
+    assert.ok(email.searchParams.get("body").includes("guest@example.test"));
+    assert.doesNotMatch(email.href,/098765|321654/);
+    await guestPage.click('.success a[href="/customer.html"]');
     await guestPage.waitForSelector("#tracking article");
     assert.equal(await guestPage.locator('a[href*="admin" i]').count(),0);
     await guestPage.close();
@@ -451,7 +463,8 @@ try {
     await page.check("[name=authorized]");
     await next();
     await page.waitForSelector('[aria-valuenow="100"]');
-    await page.click(".success a");
+    assert.match(await page.locator('.success a[href^="mailto:"]').getAttribute("href"),/47.251%2C-122.44/);
+    await page.click('.success a[href="/customer.html"]');
     await page.waitForSelector("#tracking article");
     await page.getByRole("button",{name:"Sign out"}).click();
     await page.fill("[name=pin]","012345");

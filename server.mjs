@@ -735,11 +735,22 @@ async function api(b, req, res, image) {
     const result = await update(j, "Booking requested");
     if(mobileAccount)signMobile(mobileAccount,res);
     if(guestToken)res.setHeader("Set-Cookie","fx="+guestToken+"; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"+(origin.startsWith("https:")?"; Secure":""));
-    const studio=await settings(), businessZip=studio.zip||studio.address?.match(/\b\d{5}(?:-\d{4})?\b/)?.[0]?.slice(0,5), customerZip=j.address.match(/\b\d{5}(?:-\d{4})?\b/)?.[0]?.slice(0,5), rawPhone=String(studio.phone||"").replace(/\D/g,""), businessPhone=rawPhone.length===10?"1"+rawPhone:rawPhone;
-    if(businessZip&&customerZip===businessZip&&businessPhone){
-      const text=`New repair request ${j.id}\nName: ${j.name}\nPhone: ${j.phone||"Not provided"}\nEmail: ${j.email||"Not provided"}\nAddress: ${j.address}\nDevice: ${j.device} ${j.model} (${j.storage})\nService: ${j.issue}\nAppointment: ${j.slot} PT\nHandoff: ${j.method}\nDescription: ${j.description||"None"}`;
-      result.whatsappUrl=`https://wa.me/${businessPhone}?text=${encodeURIComponent(text)}`;
-    }
+    const body = [
+      "Repair request " + j.id,
+      "Name: " + j.name,
+      "Phone: " + (j.phone || "Not provided"),
+      "Email: " + (j.email || "Not provided"),
+      "Address: " + (j.address || "Not provided"),
+      ...(j.destination ? [`Pickup map: https://www.google.com/maps/search/?api=1&query=${j.destination.lat},${j.destination.lng}`] : []),
+      "Device: " + [j.device, j.model, j.storage].join(" · "),
+      "Service: " + j.issue,
+      "Description: " + (j.description || "None"),
+      "Estimate: " + (j.estimate == null ? "After inspection" : "$" + j.estimate),
+      "Appointment: " + j.slot + " PT",
+      "Handoff: " + j.method
+    ].join("\r\n");
+    result.emailUrl = "mailto:fixtrix42@gmail.com?subject=" +
+      encodeURIComponent("FIXTRIX repair request " + j.id) + "&body=" + encodeURIComponent(body);
     return result;
   }
   const j = typeof b.id === "string" && b.id.startsWith("FX-") ? await get(b.id) : null;

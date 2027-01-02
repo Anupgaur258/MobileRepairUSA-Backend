@@ -111,7 +111,16 @@ if (uri) {
   const remove = (id) => db.prepare("delete from records where id=?").run(id);
   records = { all, get, save, remove };
 }
-const { all, get, save, remove } = records;
+const { get, save, remove } = records;
+const estimateDescription = "Estimate includes parts and labor";
+async function all(kind) {
+  const rows = await records.all(kind);
+  if (kind !== "service") return rows;
+  // Older databases contain a misencoded bullet in the default description.
+  return rows.map(row => row.description === "Starting estimate \u00e2\u20ac\u00a2 parts and labor"
+    ? { ...row, description: estimateDescription }
+    : row);
+}
 if (!(await get("seed"))) {
   if (vps) throw Error("Production seed missing");
   for (const [title, amount] of [
@@ -126,7 +135,7 @@ if (!(await get("seed"))) {
       id: randomUUID(),
       title,
       amount,
-      description: "Starting estimate â€¢ parts and labor",
+      description: estimateDescription,
     });
   await save("meta", { id: "seed" });
 }

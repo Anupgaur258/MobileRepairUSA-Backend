@@ -599,7 +599,7 @@ function body(p, paths, studio, services) {
       services
         .map(
           (s) =>
-            `<h2>${escape(s.title)}</h2><p>From $${escape(s.amount)} · ${escape(s.description)}</p>`,
+            `<h2>${escape(s.title)}</h2><p>From $${escape(s.amount)}</p><p>${escape(s.description)}</p>`,
         )
         .join("");
   if (p.id === "tracking")

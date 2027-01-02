@@ -66,8 +66,10 @@ try {
   await a("login", { email: admin, password });
   await c("register", { email: "c@example.test", password });
   await other("register", { email: "other@example.test", password });
-  await a("service", { title: "Glass", description: "Screen", amount: 123 });
+  await a("service", { title: "Glass", description: "Starting estimate \u00e2\u20ac\u00a2 parts and labor", amount: 123 });
   const { services, slots } = await c("state");
+  assert.ok(services.every(s => s.description === "Estimate includes parts and labor"));
+  assert.equal(services.find(s => s.title === "Glass").amount,123);
   const config = {
     start: 10,
     end: 18,
@@ -376,6 +378,7 @@ try {
       await page.goto(url);
       await page.locator(".hero .fan").waitFor();
       assert.equal(await page.locator(".hero .handset:visible").count(),3);
+      assert.equal(await page.locator(".repair-card").count(),0);
       const showcase = page.locator(".device-showcase");
       assert.equal(await showcase.locator('.device-lineup a[href="/booking"]').count(),6);
       assert.equal(await showcase.locator('a[href="/pickup"]').count(),1);
@@ -390,6 +393,7 @@ try {
         await page.click('#directory a[href="/services"]');
       } else await page.click('#nav a[href="/services"]');
       await page.waitForSelector(".repair-card");
+      assert.equal(await page.locator(".repair-card").count(),4);
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     }
     for (const route of ["about","pricing","pickup","faq","blog","privacy","terms","refund","warranty","policies"]) {

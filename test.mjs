@@ -362,8 +362,8 @@ try {
     await bot.close();
     await page.goto(url);
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.locator(".home-repair h1").waitFor();
-    assert.equal(await page.locator(".hero").count(),0);
+    await page.locator(".hero h1").waitFor();
+    assert.equal(await page.locator(".bench").count(),0);
     const cityLinks = await page.locator(".city-list a").evaluateAll(nodes=>nodes.map(n=>n.href));
     assert.equal(new Set(cityLinks).size,12);
     assert.equal(await page.locator(".city-list a svg").count(),12);
@@ -373,6 +373,9 @@ try {
     for (const width of [1440,820,390]) {
       await page.setViewportSize({width,height:900});
       await page.goto(url);
+      await page.locator(".hero .fan").waitFor();
+      assert.equal(await page.locator(".hero .handset:visible").count(),3);
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
       assert.equal(await page.locator('a[href*="admin" i]').count(),0);
       if (width < 1025) {
         await page.click("#menu");

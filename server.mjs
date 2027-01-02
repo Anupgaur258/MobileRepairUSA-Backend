@@ -724,8 +724,16 @@ async function api(b, req, res, image) {
     check(!j.phone || (/^\+?[0-9(). -]{7,30}$/.test(j.phone) && /^\d{7,15}$/.test(j.phone.replace(/\D/g, ""))), "Check phone number");
     check(!j.email||/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(j.email),"Check the email address");
     let guestToken="";
-    if(createGuest){guestToken=`guest-${Date.now()}-${randomBytes(32).toString("hex")}`;j.guestId=guestId(guestToken);u.guestId=j.guestId;u.email=j.email;}
+    let mobileAccount;
+    if(createGuest && b.pin !== undefined){
+      const verified=await mobile.authenticate(b,ip);
+      check((await slots()).includes(j.slot),"Time unavailable. Select another slot.");
+      mobileAccount=verified.account;
+      if(verified.fresh)await save("user",mobileAccount);
+      j.customerId=mobileAccount.customerId;
+    }else if(createGuest){guestToken=`guest-${Date.now()}-${randomBytes(32).toString("hex")}`;j.guestId=guestId(guestToken);u.guestId=j.guestId;u.email=j.email;}
     const result = await update(j, "Booking requested");
+    if(mobileAccount)signMobile(mobileAccount,res);
     if(guestToken)res.setHeader("Set-Cookie","fx="+guestToken+"; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"+(origin.startsWith("https:")?"; Secure":""));
     const studio=await settings(), businessZip=studio.zip||studio.address?.match(/\b\d{5}(?:-\d{4})?\b/)?.[0]?.slice(0,5), customerZip=j.address.match(/\b\d{5}(?:-\d{4})?\b/)?.[0]?.slice(0,5), rawPhone=String(studio.phone||"").replace(/\D/g,""), businessPhone=rawPhone.length===10?"1"+rawPhone:rawPhone;
     if(businessZip&&customerZip===businessZip&&businessPhone){

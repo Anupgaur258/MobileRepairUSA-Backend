@@ -232,7 +232,7 @@ try {
   let suffix=0;
   for (const optional of [{}, {description:null}, {description:""}, {description:"   "}]) {
     const guest = client();
-    const result = await guest("book", {...details, ...optional,phone:"253555014"+suffix++,pin:"012345",code:"321654",email:"c@example.test",service:"other-repair",slot:(await guest("state")).slots[0]});
+    const result = await guest("book", {...details, ...optional,phone:"253555014"+suffix++,email:"c@example.test",service:"other-repair",slot:(await guest("state")).slots[0]});
     const job = (await guest("state")).jobs[0];
     assert.equal(job.id,result.id);
     assert.equal(job.description,"");
@@ -357,7 +357,8 @@ try {
     await page.goto(url);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator(".hero h1").waitFor();
-    assert.equal(await page.locator(".city-map b").count(),12);
+    assert.equal(await page.locator(".city-list a").count(),12);
+    assert.equal(await page.locator(".city-map i[title]").count(),12);
     await page.getByText("Good service",{exact:true}).waitFor();
     assert.equal(await page.getByText("Testimonials (sample)").count(),0);
     for (const width of [1440,820,390]) {
@@ -453,9 +454,8 @@ try {
     await page.click(".success a");
     await page.waitForSelector("#tracking article");
     await page.getByRole("button",{name:"Sign out"}).click();
-    await page.fill("[name=phone]","2535550100");
     await page.fill("[name=pin]","012345");
-    await page.getByRole("button",{name:"Sign in",exact:true}).click();
+    await page.getByRole("button",{name:"Track repairs",exact:true}).click();
     await page.waitForSelector("#tracking article");
     const mobile = (await a("state")).jobs.find(
       (j) => j.name === "Mobile user",

@@ -375,6 +375,13 @@ try {
       await page.goto(url);
       await page.locator(".hero .fan").waitFor();
       assert.equal(await page.locator(".hero .handset:visible").count(),3);
+      const showcase = page.locator(".device-showcase");
+      assert.equal(await showcase.locator('.device-lineup a[href="/booking"]').count(),6);
+      assert.equal(await showcase.locator('a[href="/pickup"]').count(),1);
+      assert.ok(await showcase.locator("img").evaluate(async img=>{
+        await img.decode();
+        return img.naturalWidth >= 1920 && img.clientWidth > 0;
+      }));
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
       assert.equal(await page.locator('a[href*="admin" i]').count(),0);
       if (width < 1025) {

@@ -721,7 +721,6 @@ async function api(b, req, res, image) {
       phone: b.phone ? field(b.phone, 30) : (u.customerId ? u.email : ""),
       device: field(b.device),
       model: field(b.model),
-      storage: field(b.storage),
       ...(u.guestId ? { guestId: u.guestId } : {}),
       ...(u.customerId ? { customerId: u.customerId } : {}),
       description: description.trim(),
@@ -762,7 +761,7 @@ async function api(b, req, res, image) {
       "Email: " + (j.email || "Not provided"),
       "Address: " + (j.address || "Not provided"),
       ...(j.destination ? [`Pickup map: https://www.google.com/maps/search/?api=1&query=${j.destination.lat},${j.destination.lng}`] : []),
-      "Device: " + [j.device, j.model, j.storage].join(" · "),
+      "Device: " + [j.device, j.model].join(" · "),
       "Service: " + j.issue,
       "Description: " + (j.description || "None"),
       "Estimate: " + (j.estimate == null ? "After inspection" : "$" + j.estimate),
@@ -925,6 +924,10 @@ async function api(b, req, res, image) {
     if (b.status === "Ready")
       check(j.qc.length === 3, "Complete quality checks first");
     if (b.status === "Completed") {
+      // Staff confirm the actual work, which may differ from the booking request.
+      const part = b.warrantyPart ?? (/^(screen|display)( replacement| repair)?$/i.test(j.issue)
+        ? "Display" : /^battery( replacement| repair)?$/i.test(j.issue) ? "Battery" : "None");
+      check(["Display", "Battery", "Display and battery", "None"].includes(part), "Select the repaired part");
       check(due(j) <= 0 || b.cash, "Confirm collection of remaining balance");
       if (due(j) > 0)
         j.payments.push({
@@ -932,11 +935,14 @@ async function api(b, req, res, image) {
           at: stamp(),
           cents: due(j),
         });
-      const anniversary = new Date(day(0));
-      const month = anniversary.getUTCMonth();
-      anniversary.setUTCFullYear(anniversary.getUTCFullYear() + 1);
-      if (anniversary.getUTCMonth() !== month) anniversary.setUTCDate(0);
-      j.warranty = anniversary.toISOString().slice(0, 10);
+      if (part !== "None") {
+        const expiry = new Date(day(0));
+        const targetMonth = (expiry.getUTCMonth() + 6) % 12;
+        expiry.setUTCMonth(expiry.getUTCMonth() + 6);
+        if (expiry.getUTCMonth() !== targetMonth) expiry.setUTCDate(0);
+        j.warranty = expiry.toISOString().slice(0, 10);
+        j.warrantyPart = part;
+      }
       const issuedAt = stamp();
       if (j.status === "Arrived for delivery") j.deliveredAt = issuedAt;
       j.invoice = {
@@ -944,11 +950,12 @@ async function api(b, req, res, image) {
         issuedAt,
         customer: j.name,
         email: j.email,
-        device: [j.model, j.storage].filter(Boolean).join(" "),
+        device: j.model,
         service: j.issue,
         totalCents: Math.round(j.quote * 100),
         paidCents: paid(j),
         warranty: j.warranty,
+        warrantyPart: j.warrantyPart,
       };
     }
     j.status = b.status;

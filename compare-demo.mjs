@@ -163,7 +163,6 @@ try {
   for (const choice of [
     ["iPhone"],
     ["iPhone 16"],
-    ["256 GB"],
     ["Screen"],
     [null, "10:00"],
     ["Drop-off"],

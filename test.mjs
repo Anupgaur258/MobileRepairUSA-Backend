@@ -86,7 +86,6 @@ try {
     phone: "2535550100",
     device: "iPhone",
     model: "iPhone 15 Pro",
-    storage: "256 GB",
     method: "Pickup",
     address: "Tacoma",
     service: services[0].id,
@@ -105,7 +104,6 @@ try {
     assert.ok(draft.searchParams.get("body").includes(value));
   assert.equal((await firstGuest("state")).jobs[0].id,guestBooking.id);
   assert.equal((await client()("state")).jobs,undefined);
-  await c("book", {...details, storage:""}, false);
   const { id } = await c("book", details);
   await other("book", details, false);
   assert.equal((await other("state")).jobs.length, 0);
@@ -203,14 +201,16 @@ try {
   await a("rejectDelivery",{id});
   await c("requestDelivery",{id});
   await sendRider("Out for delivery");
-  await status("Completed", { cash: true });
+  await status("Completed", { cash: true, warrantyPart: "Camera" }, false);
+  await status("Completed", { cash: true, warrantyPart: "Display" });
   await c("message", { id, text: "Thank you" });
   await c("review", { id, text: "Good service" });
   await a("publish", { id });
   const state = await c("state");
   const today = new Date().toLocaleDateString("en-CA", {timeZone:"America/Los_Angeles"});
   const term = (Date.parse(state.jobs[0].warranty) - Date.parse(today)) / 86400000;
-  assert.ok([365,366].includes(term));
+  assert.ok(term >= 181 && term <= 184);
+  assert.equal(state.jobs[0].invoice.warrantyPart, "Display");
   assert.equal(state.jobs[0].invoice.warranty, state.jobs[0].warranty);
   assert.ok(state.jobs[0].deliveredAt);
   const invoice = state.jobs[0].invoice;
@@ -274,8 +274,9 @@ try {
   await a("status", {...dropId,status:"Repairing"});
   await a("report", {...dropId,condition:"Repaired",qc:["Power","Display","Function"]});
   await a("status", {...dropId,status:"Ready"});
-  await a("status", {...dropId,status:"Completed",cash:true});
+  await a("status", {...dropId,status:"Completed",cash:true,warrantyPart:"None"});
   assert.equal((await other("state")).jobs[0].invoice.paidCents,8000);
+  assert.equal((await other("state")).jobs[0].invoice.warranty,undefined);
   await a("service", {title:"Test service",description:"Test",amount:40});
   const added = (await c("state")).services.find(s => s.title==="Test service");
   await a("service", {...added,amount:50});
@@ -391,9 +392,15 @@ try {
       await page.waitForSelector(".repair-card");
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     }
-    for (const route of ["about","pricing","pickup","faq","blog","privacy","terms","refund","warranty"]) {
+    for (const route of ["about","pricing","pickup","faq","blog","privacy","terms","refund","warranty","policies"]) {
       await page.goto(url + "/" + route);
       await page.locator("h1").first().waitFor();
+      if (["terms","policies","warranty"].includes(route)) {
+        const copy = await page.locator("main").innerText();
+        assert.match(copy,/6-month/i);
+        assert.match(copy,/physical damage/i);
+        assert.doesNotMatch(copy,/one.year|12.month/i);
+      }
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), route);
     }
     await page.goto(url + "/services");
@@ -408,7 +415,7 @@ try {
     const guestPage = await browser.newPage({viewport:{width:390,height:844}});
     guestPage.setDefaultTimeout(7000);
     await guestPage.goto(url + "/booking");
-    for (const v of ["iPhone","iPhone 18 Pro Max","512 GB","other-repair"]) {
+    for (const v of ["iPhone","iPhone 18 Pro Max","other-repair"]) {
       await guestPage.click('[data-v="'+v+'"]');
       if(v==="other-repair") assert.equal(await guestPage.locator("[name=otherIssue]").evaluate(el=>el.required),false);
       await guestPage.click("#next");
@@ -446,8 +453,9 @@ try {
     await next();
     await choice("iPhone 18 Pro Max");
     await next();
-    await choice("512 GB");
-    await next();
+    await page.getByText("What needs fixing?",{exact:true}).waitFor();
+    assert.equal(await page.locator(".markers button").count(),6);
+    assert.equal(await page.locator('[data-k="storage"]').count(),0);
     await choice("other-repair");
     await page.fill("[name=otherIssue]", "Phone keeps restarting");
     await next();
@@ -469,7 +477,7 @@ try {
     await next();
     await page.fill("[name=code]","321654");
     await page.fill("[name=pin]","012345");
-    await page.waitForSelector('[aria-valuenow="86"]');
+    await page.waitForSelector('[aria-valuenow="83"]');
     await page.check("[name=authorized]");
     await next();
     await page.waitForSelector('[aria-valuenow="100"]');
@@ -485,7 +493,7 @@ try {
     );
     assert.equal(mobile.description,"Phone keeps restarting");
     assert.equal(mobile.estimate,null);
-    assert.equal(mobile.storage, "512 GB");
+    assert.equal(mobile.storage, undefined);
     assert.equal(mobile.model, "iPhone 18 Pro Max");
     assert.ok(
       await page.evaluate(() => document.documentElement.scrollWidth <= 390),
@@ -520,7 +528,7 @@ try {
     await page.selectOption("#filter", "Requested");
     assert.equal(await page.locator("article:visible").count(), 1);
     assert.ok(
-      (await page.locator("article:visible").innerText()).includes("512 GB"),
+      (await page.locator("article:visible").innerText()).includes("iPhone 18 Pro Max"),
     );
     await page.click('article:visible [data-extra="Confirmed"]');
     await page.waitForSelector("article[data-status=Confirmed]");

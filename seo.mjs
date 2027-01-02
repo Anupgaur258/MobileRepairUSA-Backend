@@ -66,7 +66,7 @@ const catalog = {
   ],
   warranty: [
     "Limited repair warranty",
-    "Review coverage for installed parts and workmanship, exclusions and how to contact FIXTRIX about a repair.",
+    "Display and battery repairs have a 6-month limited warranty from handover. Physical damage is not covered.",
   ],
   "blog/battery-care": [
     "How to investigate fast battery drain",
@@ -111,7 +111,7 @@ const content = {
   booking: [
     [
       "Before you book",
-      "Have your device model and storage capacity handy. Select a service, time and handover method. A booking requests inspection. Wait for confirmation before travelling. Enable JavaScript to use the appointment form.",
+      "Have your device model handy. Select a service, time and handover method. A booking requests inspection. Wait for confirmation before travelling. Enable JavaScript to use the appointment form.",
     ],
   ],
   pickup: [
@@ -161,7 +161,7 @@ const content = {
   terms: [
     [
       "Inspection and authorization",
-      "Booking authorizes inspection only. We ask you to approve the quote before repairs begin.",
+      "Booking authorizes inspection only. We ask you to approve the quote before repairs begin. Display and battery repairs have a 6-month limited warranty from handover. Physical damage is not covered.",
     ],
     [
       "Your data",
@@ -180,12 +180,12 @@ const content = {
   ],
   warranty: [
     [
-      "One-year limited warranty",
-      "For one year from return of the device, we will inspect and correct defects in our installed parts or workmanship at no charge.",
+      "6-month display and battery warranty",
+      "For 6 months from handover, we will fix defects in our display or battery repairs at no charge. Only the repaired display or battery is covered.",
     ],
     [
       "Exclusions and claims",
-      "New physical damage, liquid exposure, normal wear, unrelated faults and data recovery are excluded. Contact FIXTRIX with your repair ID to request service.",
+      "Physical damage, including cracks, drops and impact damage, is not covered. Liquid damage, normal wear and unrelated faults are also excluded. Contact FIXTRIX with your repair ID for help.",
     ],
   ],
   "blog/battery-care": [

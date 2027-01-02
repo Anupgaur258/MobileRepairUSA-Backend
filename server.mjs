@@ -11,16 +11,35 @@ import {
   scryptSync,
   timingSafeEqual,
 } from "node:crypto";
-import { readFileSync, mkdirSync, existsSync, statfsSync, statSync } from "node:fs";
+import { readFileSync, mkdirSync, existsSync, statfsSync, statSync, lstatSync } from "node:fs";
 import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 process.chdir(fileURLToPath(new URL(".", import.meta.url)));
-if (!process.env.TEST_MODE && existsSync(".env")) process.loadEnvFile(".env");
+const releaseId = "development"; // Set by the verified production packaging step.
+const productionRelease = releaseId.startsWith("release-") && !process.env.TEST_MODE;
+const shared = "/var/www/mbbrep";
+const vps = productionRelease && process.cwd().startsWith(shared + "/releases/");
+if (vps) {
+  // The release archive never contains configuration. Keep systemd overrides.
+  const file = shared + "/backend/.env";
+  if (existsSync(file)) {
+    const info = lstatSync(file);
+    if (!info.isFile() || info.uid !== 0 || (info.mode & 0o027))
+      throw Error("Unsafe shared environment file");
+    process.loadEnvFile(file);
+  }
+  const persistent = shared + "/backend/data";
+  if (process.env.MONGODB_URI || !existsSync(persistent + "/shop.db") ||
+      (process.env.DATA_DIR && resolve(process.env.DATA_DIR) !== persistent) ||
+      (process.env.UPLOAD_DIR && resolve(process.env.UPLOAD_DIR) !== shared + "/uploads"))
+    throw Error("Unexpected production storage configuration");
+  process.env.DATA_DIR = persistent;
+  process.env.UPLOAD_DIR = shared + "/uploads";
+} else if (!process.env.TEST_MODE && existsSync(".env")) process.loadEnvFile(".env");
 const env = process.env,
   port = Number(env.PORT || 4100),
-  origin = env.PUBLIC_URL || "http://localhost:" + port;
-const releaseId = "development"; // Set by the verified production packaging step.
+  origin = productionRelease ? "https://fixtrix.net" : env.PUBLIC_URL || "http://localhost:" + port;
 const admin = env.ADMIN_EMAIL?.toLowerCase();
 const data = env.DATA_DIR || "data";
 mkdirSync(data, { recursive: true });
@@ -94,6 +113,7 @@ if (uri) {
 }
 const { all, get, save, remove } = records;
 if (!(await get("seed"))) {
+  if (vps) throw Error("Production seed missing");
   for (const [title, amount] of [
     ["Diagnostic", 39],
     ["Liquid damage inspection", 69],
